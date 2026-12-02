@@ -413,6 +413,8 @@ async fn sync(weak: Weak<AppWindow>, page: Shared) {
         app.set_wallet_busy(true);
         app.set_wallet_error(SharedString::new());
     }
+    // Where this sync started, for its progress bar.
+    let mut start: Option<u64> = None;
     loop {
         match call(&weak, &page, "wallet_sync", json!({})).await {
             Ok(step) => {
@@ -420,6 +422,13 @@ async fn sync(weak: Weak<AppWindow>, page: Shared) {
                 if let Some(app) = weak.upgrade() {
                     let verified = height.is_some() && step["verified_height"].as_u64() == height;
                     app.set_wallet_sync_label(sync_label(height, tip, step["done"] == true, verified).into());
+                    let from = *start.get_or_insert(height.unwrap_or(0));
+                    let progress = match (step["done"] == true, height) {
+                        (true, _) => -1.0,
+                        (false, Some(h)) if tip > from => (h.saturating_sub(from)) as f32 / (tip - from) as f32,
+                        _ => 0.0,
+                    };
+                    app.set_wallet_sync_progress(progress);
                 }
                 if step["done"] == true {
                     break;
@@ -783,6 +792,12 @@ fn demo_state(app: &AppWindow, state: &str) {
                 .collect();
             app.set_wallet_phrase_pairs(ModelRc::new(VecModel::from(word_rows_of(&words, 2))));
             app.set_wallet_state("phrase".into());
+        }
+        "wallet-syncing" => {
+            app.set_wallet_state("ready".into());
+            app.set_wallet_balance("12.5".into());
+            app.set_wallet_sync_label(sync_label(Some(48_200), 62_981, false, false).into());
+            app.set_wallet_sync_progress(0.68);
         }
         _ => {
             app.set_wallet_state("ready".into());

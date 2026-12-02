@@ -93,6 +93,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
             spawn(follow_prices(weak.clone(), prices.clone(), token.clone().unwrap_or_default()));
         });
     }
+    {
+        let weak = app.as_weak();
+        app.on_hide_prices(move || {
+            let app = weak.unwrap();
+            app.set_prices_state("off".into());
+            app.set_give_usd(SharedString::new());
+            app.set_want_usd(SharedString::new());
+            app.set_price_note(SharedString::new());
+        });
+    }
     let networks: Rc<VecModel<SharedString>> = Rc::new(VecModel::default());
     app.set_networks(ModelRc::from(networks.clone()));
     {
@@ -117,7 +127,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             runtime::announce(&token);
             spawn(load_networks(app.as_weak(), Some(token), networks));
         }
-        None => set_node(&app, "idle", "Not in Home", "Open Neptune Swap from Home to reach the Neptune node."),
+        None => set_node(&app, "idle", "Open from Home", "Open Neptune Swap from elastOS Home to reach the Neptune node."),
     }
     // Development: NEPTUNE_SWAP_SIZE=360x760 lays the window out at that size (a phone).
     #[cfg(not(target_arch = "wasm32"))]
@@ -256,6 +266,10 @@ async fn follow_prices(weak: Weak<AppWindow>, prices: Rc<RefCell<Option<Value>>>
             Ok(data) => {
                 *prices.borrow_mut() = Some(data);
                 let Some(app) = weak.upgrade() else { return };
+                // Turned off in Settings meanwhile: stop asking.
+                if app.get_prices_state() == "off" {
+                    return;
+                }
                 app.set_prices_state("on".into());
                 show_usd(&app, prices.borrow().as_ref());
                 drop(app);
@@ -314,6 +328,21 @@ fn review(app: &AppWindow, prices: Option<&Value>) {
     }
 }
 
+/// A network as people say it: whether its coins are real.
+fn network_name(id: &str) -> String {
+    match id {
+        "neptune-main" => "Main network · real NPT".into(),
+        id if id.contains("regtest") => "Local test network · play money".into(),
+        id if id.contains("test") => "Test network · play money".into(),
+        other => other.into(),
+    }
+}
+
+/// The status chip's word for the network in use.
+fn network_short(id: &str) -> &'static str {
+    if id == "neptune-main" { "Main network" } else { "Test network" }
+}
+
 fn set_node(app: &AppWindow, state: &str, label: &str, detail: &str) {
     app.set_node_state(state.into());
     app.set_node_label(label.into());
@@ -330,8 +359,10 @@ async fn load_networks(weak: Weak<AppWindow>, token: Option<String>, networks: R
                 .flatten()
                 .filter_map(|n| n["id"].as_str().map(SharedString::from))
                 .collect();
+            let names: Vec<SharedString> = ids.iter().map(|id| network_name(id).into()).collect();
             networks.set_vec(ids);
             let Some(app) = weak.upgrade() else { return };
+            app.set_network_names(ModelRc::new(VecModel::from(names)));
             if networks.row_count() == 0 {
                 set_node(&app, "warn", "No node", "No Neptune network is set up on this Home yet.");
                 return;
@@ -358,14 +389,14 @@ async fn load_status(weak: Weak<AppWindow>, token: Option<String>) {
     match reply {
         Ok(data) => {
             let height = data["height"].as_u64().unwrap_or_default();
-            let label = format!("Block {}", group_thousands(height));
-            set_node(&app, "ok", &label, &format!("Your node on {network}, outbound only."));
+            let label = network_short(&network);
+            set_node(&app, "ok", label, &format!("Your node on {network} is at block {}. It only connects out.", group_thousands(height)));
             // An open swap on this network picks up where it was.
             app.invoke_swap_resume();
         }
         Err(e) => {
             let detail = NODE_MESSAGES.iter().find(|(code, _)| *code == e.code).map_or(e.message.as_str(), |m| m.1);
-            set_node(&app, "error", "Node offline", detail);
+            set_node(&app, "error", "Offline", detail);
         }
     }
 }
@@ -391,6 +422,13 @@ fn demo(app: &AppWindow) {
         _ => {}
     }
     let Some(state) = runtime::query("demo") else { return };
+    if state == "settings" {
+        app.set_page(4);
+        app.set_network_names(ModelRc::new(VecModel::from(vec![SharedString::from("Local test network · play money"), "Main network · real NPT".into()])));
+        app.set_node_label("Test network".into());
+        app.set_node_state("ok".into());
+        return;
+    }
     if state.starts_with("swap") {
         swap_ui::demo(app, &state);
         return;

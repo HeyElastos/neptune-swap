@@ -259,6 +259,67 @@ global Icons {
     out property <string> market: "M 3 8 L 4.5 3.5 L 15.5 3.5 L 17 8 M 3 8 L 17 8 M 4 8 L 4 16.5 L 16 16.5 L 16 8 M 8 16.5 L 8 12 L 12 12 L 12 16.5";
     out property <string> activity: "M 2 10 L 6 10 L 8 4.5 L 12 15.5 L 14 10 L 18 10";
     out property <string> wallet: "M 3 6 L 17 6 L 17 16 L 3 16 Z M 3 6 L 14 3 L 15 6 M 13 11 L 15 11";
+    out property <string> settings: "M 10 7 A 3 3 0 1 0 10 13 A 3 3 0 1 0 10 7 M 10 2 L 10 4.5 M 10 15.5 L 10 18 M 2 10 L 4.5 10 M 15.5 10 L 18 10 M 4.3 4.3 L 6.1 6.1 M 13.9 13.9 L 15.7 15.7 M 4.3 15.7 L 6.1 13.9 M 13.9 6.1 L 15.7 4.3";
+}
+
+// How far something has come, 0 to 1: a slim bar that fills smoothly.
+component ProgressBar inherits Rectangle {
+    in property <float> progress;
+    height: 6px;
+    border-radius: 3px;
+    background: Skin.track;
+    Rectangle {
+        x: 0;
+        height: parent.height;
+        width: parent.width * max(0, min(1, root.progress));
+        border-radius: 3px;
+        background: Skin.accent;
+        animate width { duration: 400ms; easing: ease-out; }
+    }
+}
+
+// An on/off switch with its words beside it.
+component Switch inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in-out property <bool> on;
+    callback toggled(bool);
+    height: subtitle == "" ? Ctl.m : 52px;
+    HorizontalLayout {
+        spacing: Sp.m;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.title; color: Skin.ink; font-size: Ty.body; }
+            if root.subtitle != "": Text { text: root.subtitle; color: Skin.muted; font-size: Ty.caption; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.on ? Skin.accent : Skin.track;
+                animate background { duration: Motion.hover; }
+                Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    y: 3px;
+                    x: root.on ? parent.width - self.width - 3px : 3px;
+                    border-radius: 9px;
+                    background: #FFFFFF;
+                    animate x { duration: 160ms; easing: ease-out; }
+                }
+            }
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.on = !root.on;
+            root.toggled(root.on);
+        }
+    }
 }
 
 // One place in the navigation: a tab (icon over label) on a phone, a row in the side rail on
@@ -344,6 +405,7 @@ component SwapCard inherits VerticalLayout {
     in property <string> line;
     in property <[StepRow]> steps;
     in property <bool> finished;
+    in property <float> progress;
     callback dismiss();
     padding: Sp.l;
     spacing: Sp.s;
@@ -351,6 +413,11 @@ component SwapCard inherits VerticalLayout {
         spacing: Sp.s;
         Text { text: root.finished ? "Swap" : "Swap in progress"; color: Skin.ink; font-size: Ty.body; font-weight: Ty.strong; vertical-alignment: center; }
         Text { text: root.title; color: Skin.muted; font-size: Ty.caption; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; horizontal-alignment: right; }
+    }
+    HorizontalLayout {
+        spacing: Sp.m;
+        VerticalLayout { alignment: center; horizontal-stretch: 1; ProgressBar { progress: root.progress; } }
+        Text { text: round(root.progress * 100) + "%"; color: Skin.muted; font-size: Ty.caption; vertical-alignment: center; }
     }
     for step in root.steps: HorizontalLayout {
         spacing: Sp.s;
@@ -372,7 +439,7 @@ component SwapCard inherits VerticalLayout {
     }
     Text { text: root.line; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
     Text {
-        text: "Funds stay in your Neptune wallet and your Wallet account until each step checks out; keep this page or Home open while it runs.";
+        text: "Your funds are safe at every step: if the trade does not complete, they come back to you on their own. Keep Neptune Swap open while it runs.";
         color: Skin.faint;
         font-size: Ty.caption;
         wrap: word-wrap;
@@ -473,7 +540,7 @@ component OffersCard inherits VerticalLayout {
     spacing: Sp.s;
     HorizontalLayout {
         spacing: Sp.s;
-        Text { text: "Open offers"; color: Skin.ink; font-size: Ty.body; font-weight: Ty.strong; vertical-alignment: center; }
+        Text { text: "Prices from traders"; color: Skin.ink; font-size: Ty.body; font-weight: Ty.strong; vertical-alignment: center; }
         Text { text: root.pair; color: Skin.muted; font-size: Ty.caption; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
     }
     Text { text: root.status; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
@@ -503,9 +570,9 @@ component SolverCard inherits VerticalLayout {
     callback withdraw(int);
     padding: Sp.l;
     spacing: Sp.m;
-    Text { text: "Trade as a solver"; color: Skin.ink; font-size: Ty.title; font-weight: Ty.strong; }
+    Text { text: "Become a trader"; color: Skin.ink; font-size: Ty.title; font-weight: Ty.strong; }
     Text {
-        text: "Publish a standing offer. Everyone running Neptune Swap sees it, signed with your solver ID; takers then send you a sealed request. Offers stay live while this page is open.";
+        text: "Publish a standing offer. Everyone running Neptune Swap sees it, signed with your trader ID; takers then send you a sealed request. Offers stay live while this page is open.";
         color: Skin.muted;
         font-size: Ty.small;
         wrap: word-wrap;
@@ -548,6 +615,9 @@ component WalletCard inherits VerticalLayout {
     in property <string> balance;
     in property <string> spendable;
     in property <string> sync-label;
+    // How far the sync has come this time, 0 to 1; below 0 when up to date.
+    in property <float> sync-progress: -1;
+    in property <bool> details;
     in property <string> address-short;
     in property <string> copy-note;
     in-out property <string> import-phrase;
@@ -687,11 +757,18 @@ component WalletCard inherits VerticalLayout {
     if root.state == "ready": Text { text: "Balance"; color: Skin.muted; font-size: Ty.caption; }
     if root.state == "ready": Text { text: root.balance + " NPT"; color: Skin.ink; font-size: Ty.display; font-weight: Ty.strong; }
     if root.state == "ready" && root.spendable != "": Text { text: root.spendable; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
-    if root.state == "ready": Text { text: root.sync-label; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
+    if root.state == "ready" && root.sync-progress >= 0: HorizontalLayout {
+        spacing: Sp.m;
+        VerticalLayout { alignment: center; horizontal-stretch: 1; ProgressBar { progress: root.sync-progress; } }
+        Text { text: "Syncing " + round(root.sync-progress * 100) + "%"; color: Skin.muted; font-size: Ty.caption; vertical-alignment: center; }
+    }
+    if root.state == "ready" && root.details: Text { text: root.sync-label; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
+    if root.state == "ready" && !root.details && root.sync-progress < 0 && root.sync-label != "": Text { text: "✓ Up to date"; color: Skin.good; font-size: Ty.small; }
     if root.state == "ready": HorizontalLayout {
         alignment: end;
         spacing: Sp.s;
-        Button { text: root.busy ? "Syncing…" : "Sync"; primary: false; enabled: !root.busy; clicked => { root.sync(); } }
+        // It syncs on its own; the button is for those who look at the details.
+        if root.details: Button { text: root.busy ? "Syncing…" : "Sync"; primary: false; enabled: !root.busy; clicked => { root.sync(); } }
         Button { text: "Receive"; primary: false; clicked => { root.start-receive(); } }
         Button { text: "Send"; enabled: !root.busy; clicked => { root.start-send(); } }
     }
@@ -941,6 +1018,7 @@ export component AppWindow inherits Window {
     // The unit prices and how the asked amount compares with the market.
     in property <string> price-note;
     callback show-prices();
+    callback hide-prices();
     callback amounts-changed();
     // The other chain's side: "" (nothing to say), "connect", "asking",
     // "connected" or "info", with its line of text.
@@ -1024,9 +1102,10 @@ export component AppWindow inherits Window {
         { label: "Market", icon: Icons.market, page: 2 },
         { label: "Activity", icon: Icons.activity, page: 3 },
         { label: "Wallet", icon: Icons.wallet, page: 1 },
+        { label: "Settings", icon: Icons.settings, page: 4 },
     ];
     pure function tab-of(page: int) -> int {
-        page == 0 ? 0 : page == 2 ? 1 : page == 3 ? 2 : 3
+        page == 0 ? 0 : page == 2 ? 1 : page == 3 ? 2 : page == 4 ? 4 : 3
     }
     callback page-changed(int);
     // A new page, or a new view on one (the wallet's, a swap starting), fades in.
@@ -1049,6 +1128,11 @@ export component AppWindow inherits Window {
     in property <string> wallet-balance;
     in property <string> wallet-spendable;
     in property <string> wallet-sync-label;
+    in property <float> wallet-sync-progress: -1;
+    // Settings: the networks by plain names, and whether technical details show.
+    in property <[string]> network-names;
+    in-out property <bool> show-details;
+    in property <float> swap-progress;
     in property <string> wallet-address-short;
     in property <string> wallet-copy-note;
     in-out property <string> wallet-import-phrase;
@@ -1145,6 +1229,8 @@ export component AppWindow inherits Window {
     }
 
     keys := FocusScope {
+        width: root.width;
+        height: root.height;
         key-pressed(event) => {
             if event.text == Key.Escape {
                 if root.popover != "" { root.popover = ""; return accept; }
@@ -1155,7 +1241,10 @@ export component AppWindow inherits Window {
 
         Wallpaper { }
 
+        // The whole window, whatever its size or shape: the tab bar sits at the bottom.
         VerticalLayout {
+            width: parent.width;
+            height: parent.height;
             // The bar: where you are, and the node, glanced at.
             HorizontalLayout {
                 height: 48px;
@@ -1239,7 +1328,7 @@ export component AppWindow inherits Window {
                         }
                         TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.open-popover("node", node-chip.absolute-position.x + node-chip.width, node-chip.absolute-position.y + node-chip.height); }
+                            clicked => { root.page = 4; }
                         }
                     }
                 }
@@ -1271,6 +1360,10 @@ export component AppWindow inherits Window {
                 page-flick := Flickable {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
+                    // Fills the space between the bar and the tabs, never only its content's height.
+                    min-height: 0px;
+                    preferred-height: 0px;
+                    max-height: 100000px;
                     states [
                         entering when root.entering: {
                             page-flick.opacity: 0;
@@ -1350,6 +1443,74 @@ export component AppWindow inherits Window {
                             }
                             TouchArea { mouse-cursor: pointer; clicked => { root.page = 3; } }
                         }
+                    // Settings: the few choices there are, in plain words.
+                    if root.page == 4: Glass {
+                        height: settings.preferred-height;
+                        settings := VerticalLayout {
+                            padding: Sp.l;
+                            spacing: Sp.s;
+                            Text { text: "Network"; color: Skin.muted; font-size: Ty.caption; }
+                            for name[i] in root.network-names: Row {
+                                title: name;
+                                chosen: i == root.network-index;
+                                clicked => { root.pick-network(i); }
+                            }
+                            if root.network-names.length == 0: Text {
+                                text: "Open Neptune Swap from elastOS Home to choose a network.";
+                                color: Skin.muted;
+                                font-size: Ty.small;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { height: 1px; background: Skin.track; }
+                            Text { text: "elastOS Wallet"; color: Skin.muted; font-size: Ty.caption; }
+                            HorizontalLayout {
+                                spacing: Sp.m;
+                                Text {
+                                    text: root.wallet-short != "" ? "Connected · " + root.wallet-short : "Not connected. You approve payments and swaps there with your passkey.";
+                                    color: Skin.ink;
+                                    font-size: Ty.small;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                if root.wallet-short == "" && root.in-home: Button { text: "Connect"; clicked => { root.connect-wallet(); } }
+                            }
+                            Rectangle { height: 1px; background: Skin.track; }
+                            Switch {
+                                title: "Show prices in USD";
+                                subtitle: "Asks CoinGecko and Kraken, which see this computer's address but never what you swap.";
+                                on: root.prices-state == "on" || root.prices-state == "asking";
+                                toggled(on) => { if on { root.show-prices(); } else { root.hide-prices(); } }
+                            }
+                            Rectangle { height: 1px; background: Skin.track; }
+                            // Words above the choice: fits the narrowest phone.
+                            Text {
+                                text: "How long traders can answer";
+                                color: Skin.ink;
+                                font-size: Ty.body;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                Segmented {
+                                    options: ["5 min", "10 min", "30 min"];
+                                    selected <=> root.ttl-index;
+                                }
+                            }
+                            Rectangle { height: 1px; background: Skin.track; }
+                            Switch {
+                                title: "Show technical details";
+                                subtitle: "Block heights, the node, signed messages and every step's full status.";
+                                on <=> root.show-details;
+                            }
+                            if root.show-details && root.node-detail != "": Text {
+                                text: root.node-detail;
+                                color: Skin.muted;
+                                font-size: Ty.small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
                     if root.page == 2: Glass {
                         height: offers-card.preferred-height;
                         offers-card := OffersCard {
@@ -1394,6 +1555,8 @@ export component AppWindow inherits Window {
                             balance: root.wallet-balance;
                             spendable: root.wallet-spendable;
                             sync-label: root.wallet-sync-label;
+                            sync-progress: root.wallet-sync-progress;
+                            details: root.show-details;
                             address-short: root.wallet-address-short;
                             copy-note: root.wallet-copy-note;
                             import-phrase <=> root.wallet-import-phrase;
@@ -1472,27 +1635,11 @@ export component AppWindow inherits Window {
                                 }
                             }
                             want-leg := Leg {
-                                label: "You want at least";
+                                label: "You receive at least";
                                 asset: root.assets[root.want-index];
                                 amount <=> root.want-amount;
                                 usd: root.want-usd;
                                 pick-asset(right, bottom) => { root.open-popover("want", right, bottom); }
-                            }
-                            HorizontalLayout {
-                                spacing: Sp.m;
-                                padding-top: Sp.xs;
-                                Text {
-                                    text: "Solvers can answer for";
-                                    color: Skin.muted;
-                                    font-size: Ty.small;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    wrap: word-wrap;
-                                }
-                                Segmented {
-                                    options: ["5 min", "10 min", "30 min"];
-                                    selected <=> root.ttl-index;
-                                }
                             }
                             // The market for this pair: which offer the form follows, and a button
                             // that fetches the best one now.
@@ -1537,12 +1684,6 @@ export component AppWindow inherits Window {
                                 font-size: Ty.small;
                                 wrap: word-wrap;
                             }
-                            if root.prices-state == "off" || root.prices-state == "denied": Text {
-                                text: root.prices-state == "denied" ? "USD prices were not approved. Ask again" : "Show USD prices";
-                                color: Skin.accent-text;
-                                font-size: Ty.small;
-                                TouchArea { mouse-cursor: pointer; clicked => { root.show-prices(); } }
-                            }
                             if root.form-error != "": Text {
                                 text: root.form-error;
                                 color: Skin.danger;
@@ -1563,6 +1704,7 @@ export component AppWindow inherits Window {
                             line: root.swap-line;
                             steps: root.swap-steps;
                             finished: root.swap-finished;
+                            progress: root.swap-progress;
                             dismiss => { root.swap-dismiss(); }
                         }
                     }
@@ -1692,9 +1834,8 @@ export component AppWindow inherits Window {
                     font-weight: Ty.strong;
                 }
                 for item in [
-                    { label: "You give", value: root.sum-give },
-                    { label: "You want at least", value: root.sum-want },
-                    { label: "Solvers can answer for", value: root.sum-until },
+                    { label: "You pay", value: root.sum-give },
+                    { label: "You receive at least", value: root.sum-want },
                 ]: Rectangle {
                     border-radius: Rad.ctrl;
                     background: Skin.on-glass;
@@ -1715,12 +1856,18 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 Text {
+                    text: "Safe by design: each side's coins are locked so they can only go to the other side or back to their owner. If the trade does not complete, yours come back to you automatically.";
+                    color: Skin.muted;
+                    font-size: Ty.small;
+                    wrap: word-wrap;
+                }
+                if root.show-details: Text {
                     text: (root.show-json ? "▾ " : "▸ ") + "Message as signed";
                     color: Skin.accent-text;
                     font-size: Ty.small;
                     TouchArea { mouse-cursor: pointer; clicked => { root.show-json = !root.show-json; } }
                 }
-                if root.show-json: Rectangle {
+                if root.show-details && root.show-json: Rectangle {
                     border-radius: Rad.ctrl;
                     background: Skin.on-glass;
                     height: json.preferred-height + 2 * Sp.m;
@@ -1743,7 +1890,7 @@ export component AppWindow inherits Window {
                         clicked => { root.review-open = false; }
                     }
                     Button {
-                        text: "Send to solver";
+                        text: "Start swap";
                         enabled: root.send-ready;
                         clicked => { root.send-swap(); }
                     }

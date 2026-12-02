@@ -412,14 +412,14 @@ fn take(app: &AppWindow, state: &Shared, row: usize, auto: bool) -> bool {
     app.set_give_amount(give_text.into());
     app.set_want_amount(want_text.into());
     app.set_form_error(SharedString::new());
-    app.set_offers_status(format!("Filled from solver {solver}'s offer, at its rate.").into());
+    app.set_offers_status(format!("Filled from trader {solver}'s price.").into());
     true
 }
 
 async fn load_identity(weak: Weak<AppWindow>, state: Shared) {
     let Some(app) = weak.upgrade() else { return };
     let (Some(network), Some(token)) = (network(&app), state.borrow().token.clone()) else {
-        app.set_solver_error("Open Neptune Swap from Home to trade as a solver.".into());
+        app.set_solver_error("Open Neptune Swap from Home to trade as a trader.".into());
         return;
     };
     drop(app);
@@ -434,7 +434,7 @@ async fn load_identity(weak: Weak<AppWindow>, state: Shared) {
         }
         Err(e) => {
             if let Some(app) = weak.upgrade() {
-                let message = if e.message.contains("no wallet") { "Create a wallet first: the solver ID comes from its seed.".to_string() } else { e.message };
+                let message = if e.message.contains("no wallet") { "Create a wallet first: the trader ID comes from its seed.".to_string() } else { e.message };
                 app.set_solver_error(message.into());
             }
         }
@@ -443,7 +443,7 @@ async fn load_identity(weak: Weak<AppWindow>, state: Shared) {
 
 /// Signs `offer` with the solver key and sends it on the topic.
 async fn send(state: &Shared, network_id: &str, offer: &Offer) -> Result<(), String> {
-    let token = state.borrow().token.clone().ok_or("Open Neptune Swap from Home to trade as a solver.")?;
+    let token = state.borrow().token.clone().ok_or("Open Neptune Swap from Home to trade as a trader.")?;
     let signed = runtime::provider("offer_sign", &json!({ "network": network_id, "offer": offer }), &token).await.map_err(|e| e.message)?;
     let topic = signed["topic"].as_str().ok_or("no topic")?.to_string();
     let message = signed["message"].as_str().ok_or("no signature")?.to_string();

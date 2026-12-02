@@ -136,7 +136,7 @@ impl Swap {
     /// A new swap: `intent` sealed to `solver` under a fresh one-time DID made from `seed`
     /// (32 random bytes). Returns the swap and the sealed intent to send.
     pub fn start(intent: Intent, solver: &str, main_net: bool, seed: [u8; 32], now: u64) -> Result<(Self, Vec<u8>), String> {
-        let solver_did = DidKey::parse(solver).map_err(|e| format!("The solver's DID: {e}"))?;
+        let solver_did = DidKey::parse(solver).map_err(|e| format!("The trader's DID: {e}"))?;
         let key = SigningKey::from_bytes(&seed);
         let net = if main_net { Net::Main } else { Net::Test };
         let bytes = Signed::sign(&intent, &key, net).and_then(|s| s.encode()).map_err(|e| e.to_string())?;
@@ -147,7 +147,7 @@ impl Swap {
             main_net,
             gives_npt: intent.give.is_npt(),
             step: Step::Asked,
-            line: "Sent to the solver; waiting for its quote.".into(),
+            line: "Asked the trader; waiting for the answer.".into(),
             key: hex_seed(&seed),
             solver: solver.to_string(),
             intent: decoded,
@@ -249,7 +249,7 @@ impl Swap {
         }
         let quote: Decoded<Quote> = decode(bytes, now, self.net()).map_err(|e| e.to_string())?;
         if quote.signer.to_string() != self.solver {
-            return Err("a quote from someone else than the solver asked".into());
+            return Err("a quote from someone else than the trader asked".into());
         }
         quote.body.answers(&self.intent).map_err(|e| e.to_string())?;
         self.quote = Some(quote);
@@ -290,7 +290,7 @@ impl Swap {
         } else {
             self.claim_index = Some(claim_index);
             self.step = Step::AwaitNptLock;
-            self.line = "Accepted. Waiting for the solver to lock its NPT.".into();
+            self.line = "Accepted. Waiting for the trader to lock its NPT.".into();
         }
         Ok(sealed)
     }
@@ -334,7 +334,7 @@ impl Swap {
         let (_, sealed) = self.sign_and_seal(&body, &self.solver.clone(), now)?;
         self.job = None;
         self.step = Step::AwaitEvmLock;
-        self.line = "Your NPT is locked. Waiting for the solver's lock on Base.".into();
+        self.line = "Your NPT is locked. Waiting for the trader's lock on Base.".into();
         Ok(sealed)
     }
 
@@ -348,7 +348,7 @@ impl Swap {
         evm_leg::check_named_contract(&locked.body.contract)?;
         self.evm_id = Some(locked.body.id);
         self.step = Step::CheckEvmLock;
-        self.line = "The solver locked on Base; checking it on the chain.".into();
+        self.line = "The trader locked on Base; checking it on the chain.".into();
         Ok(())
     }
 
@@ -361,7 +361,7 @@ impl Swap {
         let (quote, accept) = (self.quote()?, self.accept_msg()?);
         let want = &self.intent.body.want;
         Ok(Expected {
-            sender: parse_address(&quote.body.refund_key).ok_or("the solver's Base key")?,
+            sender: parse_address(&quote.body.refund_key).ok_or("the trader's Base key")?,
             receiver: parse_address(&accept.body.claim_key).ok_or("your Base account")?,
             token: evm_leg::token_of(want.chain, &want.symbol)?.unwrap_or([0; 20]),
             amount: quote.body.want_amount.units(),
@@ -383,7 +383,7 @@ impl Swap {
         self.evm_refund_after = Some(view.refund_after);
         let needed = self.other().confirmations();
         if confirmations < needed {
-            self.line = format!("The solver's lock is good; waiting for confirmations ({confirmations}/{needed}).");
+            self.line = format!("The trader's lock is good; waiting for confirmations ({confirmations}/{needed}).");
             return Ok(false);
         }
         self.step = Step::Claiming;
@@ -432,7 +432,7 @@ impl Swap {
         self.note = Some(locked.body.note.clone());
         self.from_height = Some(locked.body.from_height);
         self.step = Step::CheckNptLock;
-        self.line = "The solver locked its NPT; checking it on your node.".into();
+        self.line = "The trader locked its NPT; checking it on your node.".into();
         self.npt_check_request()
     }
 
@@ -465,11 +465,11 @@ impl Swap {
         let refund_ms = reply["refund_after_ms"].as_u64().ok_or("no refund time")?;
         let quote = self.quote()?;
         let refund_after = other_refund_at(self.other(), refund_ms / 1000, quote.body.other_lock_secs, now)
-            .map_err(|_| "Too little time is left before the solver's NPT refund: not locking.".to_string())?;
+            .map_err(|_| "Too little time is left before the trader's NPT refund: not locking.".to_string())?;
         self.neptune_refund_ms = Some(refund_ms);
         self.evm_refund_after = Some(refund_after);
         self.step = Step::LockingEvm;
-        self.line = "The solver's NPT is locked for you. Locking on Base: approve it in the Wallet app.".into();
+        self.line = "The trader's NPT is locked for you. Locking on Base: approve it in the Wallet app.".into();
         Ok(true)
     }
 
@@ -477,7 +477,7 @@ impl Swap {
     pub fn evm_lock_txs(&self) -> Result<Vec<Tx>, String> {
         let (quote, accept) = (self.quote()?, self.accept_msg()?);
         let give = &self.intent.body.give;
-        let receiver = parse_address(&quote.body.claim_key).ok_or("the solver's Base key")?;
+        let receiver = parse_address(&quote.body.claim_key).ok_or("the trader's Base key")?;
         let hash_lock = parse_word(quote.body.hash_lock.as_deref().ok_or("no hash lock")?).ok_or("hash lock")?;
         let _ = accept;
         Ok(evm_leg::lock_txs(
@@ -510,7 +510,7 @@ impl Swap {
         self.evm_id = Some(hex(&id)[2..].to_string());
         self.evm_from_block = Some(self.evm_from_block.map_or(block, |b| b.min(block)));
         self.step = Step::AwaitSecret;
-        self.line = "Locked on Base. Waiting for the solver to claim it, which reveals the secret.".into();
+        self.line = "Your side is locked. Waiting for the trader to take theirs.".into();
         Ok(sealed)
     }
 
@@ -579,7 +579,7 @@ impl Swap {
             return Err("that secret does not open this swap".into());
         }
         self.step = Step::ClaimingNpt;
-        self.line = "The solver claimed on Base. Claiming your NPT (proving takes a few minutes)…".into();
+        self.line = "The trader claimed on Base. Claiming your NPT (proving takes a few minutes)…".into();
         Ok(json!({
             "note": self.note.clone().ok_or("no lock note")?,
             "preimage": hex(secret)[2..],
@@ -621,10 +621,10 @@ impl Swap {
             Step::Accepted if quote_expiry.is_some_and(|at| now > at) => self.fail("The quote expired before your NPT was locked. Nothing was locked."),
             Step::AwaitEvmLock | Step::CheckEvmLock | Step::LockingNpt if self.neptune_refund_ms.is_some_and(|ms| now * 1000 >= ms) => {
                 self.step = Step::RefundingNpt;
-                self.line = "The solver did not lock in time. Taking your NPT back.".into();
+                self.line = "The trader did not lock in time. Taking your NPT back.".into();
             }
             Step::AwaitNptLock | Step::CheckNptLock if now > self.accepted_at + NPT_LOCK_WAIT_SECS => {
-                self.fail("The solver did not lock its NPT in time. Nothing of yours was locked.")
+                self.fail("The trader did not lock its NPT in time. Nothing of yours was locked.")
             }
             _ => {}
         }
@@ -646,7 +646,7 @@ impl Swap {
             }
             Step::AwaitSecret if self.evm_refund_after.is_some_and(|at| chain_now >= at) => {
                 self.step = Step::RefundingEvm;
-                self.line = "The solver did not claim in time. Taking your Base lock back: approve it in the Wallet app.".into();
+                self.line = "The trader did not claim in time. Taking your Base lock back: approve it in the Wallet app.".into();
             }
             _ => {}
         }

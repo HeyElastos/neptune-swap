@@ -78,9 +78,9 @@ pub fn send_state(app: &AppWindow, account: Option<&Account>, token: bool) -> (b
         return (false, "Connect elastOS Wallet first: the Base side runs through it.".into());
     }
     if offers_ui::taken_offer(app).is_none() {
-        return (false, "Pick an open offer first: the swap goes sealed to that offer's solver.".into());
+        return (false, "Pick a trader's price first: tap Find best offer, or choose one in Market.".into());
     }
-    (true, "A one-time DID signs it, and it goes sealed to the offer's solver over the carrier. Nobody else can read it.".into())
+    (true, "It goes straight to the trader, encrypted. Nobody else can read it.".into())
 }
 
 fn deals_topic(main_net: bool) -> &'static str {
@@ -445,7 +445,7 @@ async fn step(
                 let locked_at = match swap.evm_lock_block {
                     Some(block) => block,
                     None => {
-                        let block = evm_leg::locked_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("The solver's Base lock is not on chain yet.")?;
+                        let block = evm_leg::locked_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("The trader's Base lock is not on chain yet.")?;
                         swap.evm_lock_block = Some(block);
                         block
                     }
@@ -476,7 +476,7 @@ async fn step(
                 } else {
                     // Refunded by the solver: wait for the NPT refund at its timeout.
                     swap.step = Step::CheckEvmLock;
-                    swap.line = "The solver took its Base lock back. Your NPT comes back after its timeout.".into();
+                    swap.line = "The trader took its Base lock back. Your NPT comes back after its timeout.".into();
                 }
                 return Ok(());
             }
@@ -526,7 +526,7 @@ async fn step(
                 // has not landed cannot land any more.
                 if swap.evm_refund_after().is_some_and(|at| base_clock().is_ok_and(|t| t > at)) {
                     swap.step = Step::Failed;
-                    swap.line = "Your Base lock never landed; nothing of yours was locked. The solver's NPT goes back to it.".into();
+                    swap.line = "Your Base lock never landed; nothing of yours was locked. The trader's NPT goes back to it.".into();
                 } else {
                     swap.line = "Waiting for your Base lock to land…".into();
                 }
@@ -535,7 +535,7 @@ async fn step(
             evm_leg::require_test_chain(ns, token).await?;
             if !swap.evm_lock_in_time(base_clock()?.max(now)) {
                 swap.step = Step::Failed;
-                swap.line = "Too late to lock on Base safely; nothing of yours was locked there. The solver's NPT goes back to it.".into();
+                swap.line = "Too late to lock on Base safely; nothing of yours was locked there. The trader's NPT goes back to it.".into();
                 return Ok(());
             }
             let account = account_for(state, swap)?;
@@ -661,7 +661,7 @@ fn completed(swap: &Swap) -> bool {
 /// The steps the card lists for this direction, and where the swap is among them.
 fn steps(swap: &Swap) -> (Vec<&'static str>, usize) {
     if swap.gives_npt {
-        let names = vec!["Quote from the solver", "Accept", "Lock your NPT", "Solver locks on Base", "Claim on Base"];
+        let names = vec!["A trader answers", "You accept the price", "Your NPT is locked safely", "The trader locks their side", "You receive your coins"];
         let at = match swap.step {
             Step::Asked => 0,
             Step::Quoted => 1,
@@ -672,7 +672,7 @@ fn steps(swap: &Swap) -> (Vec<&'static str>, usize) {
         };
         (names, at)
     } else {
-        let names = vec!["Quote from the solver", "Accept", "Solver locks NPT", "Lock on Base", "Solver claims (the secret goes public)", "Claim your NPT"];
+        let names = vec!["A trader answers", "You accept the price", "The trader locks the NPT", "Your side is locked safely", "The trader takes their side", "You receive your NPT"];
         let at = match swap.step {
             Step::Asked => 0,
             Step::Quoted => 1,
@@ -746,6 +746,8 @@ fn render(app: &AppWindow, state: &Shared) {
     app.set_swap_title(format!("{} → {}", swap.give_label(), swap.want_label()).into());
     app.set_swap_line(line.into());
     app.set_swap_finished(!swap.open_ended());
+    let progress = if swap.open_ended() { at as f32 / names.len() as f32 } else { 1.0 };
+    app.set_swap_progress(progress);
     app.set_swap_steps(ModelRc::new(VecModel::from(rows)));
 }
 
@@ -762,13 +764,15 @@ pub fn demo(app: &AppWindow, which: &str) {
     app.set_page(3);
     if which == "swap-get" {
         app.set_swap_title("250 USDC → 1,600 NPT".into());
-        app.set_swap_line("Locked on Base. Waiting for the solver to claim it, which reveals the secret.".into());
-        let names = ["Quote from the solver", "Accept", "Solver locks NPT", "Lock on Base", "Solver claims (the secret goes public)", "Claim your NPT"];
+        app.set_swap_line("Your side is locked. Waiting for the trader to take theirs.".into());
+        let names = ["A trader answers", "You accept the price", "The trader locks the NPT", "Your side is locked safely", "The trader takes their side", "You receive your NPT"];
         app.set_swap_steps(ModelRc::new(VecModel::from(rows(4, &names))));
+        app.set_swap_progress(4.0 / 6.0);
     } else {
         app.set_swap_title("1,600 NPT → 250 USDC".into());
-        app.set_swap_line("The solver's lock is good; waiting for confirmations (4/10).".into());
-        let names = ["Quote from the solver", "Accept", "Lock your NPT", "Solver locks on Base", "Claim on Base"];
+        app.set_swap_line("The trader's lock is good; waiting for confirmations (4/10).".into());
+        let names = ["A trader answers", "You accept the price", "Your NPT is locked safely", "The trader locks their side", "You receive your coins"];
         app.set_swap_steps(ModelRc::new(VecModel::from(rows(3, &names))));
+        app.set_swap_progress(3.0 / 5.0);
     }
 }

@@ -55,7 +55,7 @@ pub fn market_note(give_usd: f64, want_usd: f64) -> String {
     if pct.abs() < 1.0 {
         "Close to the market rate.".into()
     } else if pct > 0.0 {
-        format!("You ask {:.0}% more than the market rate; solvers may not answer.", pct)
+        format!("You ask {:.0}% more than the market rate; traders may not answer.", pct)
     } else {
         format!("You would get {:.0}% less than the market rate.", -pct)
     }
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn asking_more_and_fair_and_missing_prices_read_well() {
-        assert_eq!(market_note(100.0, 130.0), "You ask 30% more than the market rate; solvers may not answer.");
+        assert_eq!(market_note(100.0, 130.0), "You ask 30% more than the market rate; traders may not answer.");
         assert_eq!(market_note(100.0, 100.4), "Close to the market rate.");
         let l = lines(&prices(), ("ELA", "5"), ("NPT", "10"), 0);
         assert_eq!((l.give.as_str(), l.want.as_str()), ("", "≈ $1.50"));

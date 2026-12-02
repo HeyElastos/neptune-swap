@@ -72,7 +72,7 @@ impl Board {
         } else {
             let mine = self.offers.keys().filter(|(s, _)| *s == solver).count();
             if mine >= PER_SOLVER {
-                return Err("this solver has enough offers listed".into());
+                return Err("this trader has enough offers listed".into());
             }
             if self.offers.len() >= TOTAL {
                 self.prune(now);
@@ -85,7 +85,7 @@ impl Board {
                     Some(k) => {
                         self.offers.remove(&k);
                     }
-                    None => return Err("the board is full of trusted solvers' offers".into()),
+                    None => return Err("the board is full of trusted traders' offers".into()),
                 }
             }
         }

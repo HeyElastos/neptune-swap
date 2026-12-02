@@ -52,7 +52,7 @@ pub struct Tx {
 pub fn check_named_contract(named_hex: &str) -> Result<(), String> {
     match parse_address(named_hex) {
         Some(a) if a == HTLC_ADDRESS => Ok(()),
-        _ => Err("The solver named another contract than the swap contract.".into()),
+        _ => Err("The trader named another contract than the swap contract.".into()),
     }
 }
 
@@ -99,7 +99,7 @@ pub struct Expected {
 /// still time to claim it safely. Errors are sentences for the person.
 pub fn check_lock(view: &LockView, want: &Expected, chain: Chain, neptune_refund_at: u64, now: u64) -> Result<(), String> {
     let checks = [
-        (view.sender == want.sender, "The lock is not from the solver that quoted."),
+        (view.sender == want.sender, "The lock is not from the trader that quoted."),
         (view.receiver == want.receiver, "The lock is not for your Wallet account."),
         (view.token == want.token, "The lock holds another token."),
         (view.amount == want.amount, "The lock holds another amount than agreed."),
@@ -336,7 +336,7 @@ mod tests {
         let now = 100_000 - Chain::Base.claim_margin_secs();
         assert_eq!(check_lock(&view(), &expected(), Chain::Base, neptune_refund, now), Ok(()));
         let wrong = [
-            (LockView { sender: USER, ..view() }, "not from the solver"),
+            (LockView { sender: USER, ..view() }, "not from the trader"),
             (LockView { receiver: SOLVER, ..view() }, "not for your Wallet"),
             (LockView { token: [1; 20], ..view() }, "another token"),
             (LockView { amount: 1, ..view() }, "another amount"),
