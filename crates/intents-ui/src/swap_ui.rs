@@ -441,15 +441,10 @@ async fn step(
                 // About two days of Base blocks back: a page closed for a long while still finds it.
                 swap.watch_from(latest.saturating_sub(evm_htlc::LOG_PAGE * 45));
                 let view = evm_leg::lock_view(ns, &id, token).await?;
-                // Confirmations from the lock's own block, not from when this page saw it.
-                let locked_at = match swap.evm_lock_block {
-                    Some(block) => block,
-                    None => {
-                        let block = evm_leg::locked_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("The trader's Base lock is not on chain yet.")?;
-                        swap.evm_lock_block = Some(block);
-                        block
-                    }
-                };
+                // Confirmations from this lock's own `Locked` log, read on every pass: never a
+                // block kept for an earlier lock id, and a lock a reorganisation moved counts
+                // from its new block.
+                let locked_at = evm_leg::locked_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("The trader's Base lock is not on chain yet.")?;
                 let _ = swap.check_evm_lock(&view, latest.saturating_sub(locked_at) + 1, base_clock()?);
             }
         }

@@ -73,11 +73,10 @@ pub struct Deal {
     from_height: u64,
     neptune_refund_ms: u64,
     /// The EVM lock's id; the block its logs are searched from (the solver's own lock: the
-    /// height before it went out); the block the user's lock was first seen at.
+    /// height before it went out; the user's lock: the height at the accept).
     evm_id: Option<Word>,
     evm_refund_after: u64,
     evm_from_block: Option<u64>,
-    seen_at: Option<u64>,
     /// When the Neptune claim or refund was submitted, and which (true: claim).
     submitted: Option<(u64, bool)>,
     /// The solver gives NPT: its claim on the EVM chain went out, so the secret is public;
@@ -165,7 +164,6 @@ impl Deal {
             evm_id: None,
             evm_refund_after: 0,
             evm_from_block: None,
-            seen_at: None,
             submitted: None,
             claim_sent: false,
             line: "quoted".into(),
@@ -230,6 +228,8 @@ impl Deal {
                 return Ok(None);
             }
             self.from_height = c.neptune.tip()?;
+            // Where the user's EVM lock is searched from: its own `Locked` log counts its depth.
+            self.evm_from_block = Some(c.evm.block_number()?);
             self.neptune_refund_ms = (now_secs() + self.quote.body.neptune_lock_secs) * 1000;
             // Kept before the lock goes out: a restart then still refunds it.
             self.stage = Stage::AwaitEvm;
@@ -466,9 +466,17 @@ impl Deal {
             self.stage = Stage::AwaitEvm;
             return Ok(());
         }
+        // Depth from this lock's own `Locked` log, read now: never from a block noted for an
+        // earlier lock or an earlier look, so a second lock notice or a reorganisation that moves
+        // the lock counts from where the lock is.
         let latest = c.evm.block_number()?;
-        let first = *self.seen_at.get_or_insert(latest);
-        if latest.saturating_sub(first) < self.intent.body.other_chain().confirmations() {
+        let from = self.evm_from_block.unwrap_or_else(|| latest.saturating_sub(evm_htlc::LOG_PAGE * 45));
+        let locked = c.evm.logs(&HTLC_ADDRESS, &evm_htlc::keccak(b"Locked(bytes32,address,address,address,uint256,bytes32,uint64)"), &id, from)?;
+        let Some(at) = locked.iter().filter(|l| l.address == HTLC_ADDRESS).filter_map(|l| l.block).max() else {
+            self.line = "the user's EVM lock is not in a block yet".into();
+            return Ok(());
+        };
+        if latest.saturating_sub(at) + 1 < self.intent.body.other_chain().confirmations() {
             self.line = "the user's EVM lock is good; waiting for confirmations".into();
             return Ok(());
         }
@@ -570,7 +578,6 @@ mod tests {
             evm_id: Some([9; 32]),
             evm_refund_after: 1_899_990_000,
             evm_from_block: None,
-            seen_at: None,
             submitted: Some((5, true)),
             claim_sent: false,
             line: "EVM locked".into(),

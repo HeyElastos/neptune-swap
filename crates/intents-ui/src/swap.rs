@@ -114,9 +114,6 @@ pub struct Swap {
     /// Gets NPT: the Base lock went to Wallet (it may land later even if the page lost track).
     #[serde(default)]
     pub lock_broadcast: bool,
-    /// Gives NPT: the Base block the solver's lock was made in, once found.
-    #[serde(default)]
-    pub evm_lock_block: Option<u64>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -168,7 +165,6 @@ impl Swap {
             submitted_at: None,
             last_sent: None,
             lock_broadcast: false,
-            evm_lock_block: None,
         };
         Ok((swap, sealed))
     }

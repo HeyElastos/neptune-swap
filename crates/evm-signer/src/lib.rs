@@ -180,6 +180,8 @@ pub struct LogEntry {
     pub address: Address,
     pub topics: Vec<Word>,
     pub data: Vec<u8>,
+    /// The block the log is in (absent from a log still pending).
+    pub block: Option<u64>,
 }
 
 impl LogEntry {
@@ -193,6 +195,7 @@ impl LogEntry {
                 .map(|t| t.as_str().and_then(evm_htlc::parse_word).context("topic"))
                 .collect::<Result<_>>()?,
             data: parse_hex(l["data"].as_str().context("data")?).context("data")?,
+            block: quantity(&l["blockNumber"]).ok().map(|b| b as u64),
         })
     }
 
@@ -276,5 +279,18 @@ mod tests {
         let receipt = node.send(&alice, &to, 12345, vec![]).unwrap();
         assert!(receipt.ok);
         assert_eq!(node.balance(&to).unwrap() - before, 12345);
+    }
+}
+
+#[cfg(test)]
+mod log_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_log_knows_its_block() {
+        let log = json!({"address": "0x00000000000000000000000000000000000000aa", "topics": [], "data": "0x", "blockNumber": "0x2a"});
+        assert_eq!(LogEntry::from_json(&log).unwrap().block, Some(42));
+        let pending = json!({"address": "0x00000000000000000000000000000000000000aa", "topics": [], "data": "0x", "blockNumber": null});
+        assert_eq!(LogEntry::from_json(&pending).unwrap().block, None, "a pending log counts no depth");
     }
 }
