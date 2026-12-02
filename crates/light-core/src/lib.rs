@@ -119,7 +119,43 @@ pub struct WalletState {
     /// addresses handed out then move past every key a coin came to.
     #[serde(default)]
     pub rescan_counters: bool,
+    /// The proven work of the last tip this wallet verified, kept apart from
+    /// `verified`: a floor that a step back or a rescan never lowers. None in
+    /// states saved before it was kept (`verified`'s work stands in then).
+    #[serde(default)]
+    pub verified_work: Option<String>,
+    /// The lowest sync height this wallet was ever started at (a new wallet's
+    /// tip, an import's block before its height): where a rescan starts.
+    #[serde(default)]
+    pub first_height: Option<u64>,
 }
+
+/// A whole copy of the chain-derived state at one sync point, to step back to
+/// when the block the wallet stands on leaves the node's chain.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainSnapshot {
+    pub sync: Option<SyncPoint>,
+    pub coins: Vec<Coin>,
+    pub mutator_set: Option<MutatorSetAccumulator>,
+    pub verified: Option<VerifiedPoint>,
+}
+
+/// A block that does not name the wallet's sync point as its parent: the
+/// block the wallet stands on is no longer the node's, or the node served a
+/// block on no chain. The caller steps back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotOnChain {
+    /// The height of the block that did not follow.
+    pub height: u64,
+}
+
+impl std::fmt::Display for NotOnChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "block {} does not follow block {} (reorg or wrong node)", self.height, self.height.saturating_sub(1))
+    }
+}
+
+impl std::error::Error for NotOnChain {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifiedPoint {
@@ -199,7 +235,7 @@ impl LightWallet {
         let words: Vec<&str> = phrase.split_whitespace().collect();
         ensure!(words.len() == 18, "a Neptune seed phrase has 18 words, got {}", words.len());
         let entropy = WalletEntropy::from_phrase(words)?;
-        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false };
+        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false, verified_work: None, first_height: None };
         Self::with_state(entropy, state)
     }
 
@@ -227,6 +263,54 @@ impl LightWallet {
             *want = (*want).max(old.derived[slot]);
         }
         self.derive_up_to(wanted);
+    }
+
+    /// The chain-derived state as it stands.
+    pub fn chain_snapshot(&self) -> ChainSnapshot {
+        ChainSnapshot {
+            sync: self.state.sync,
+            coins: self.state.coins.clone(),
+            mutator_set: self.state.mutator_set.clone(),
+            verified: self.state.verified.clone(),
+        }
+    }
+
+    /// Steps back to `snapshot`: restores only what comes from the chain (the
+    /// sync point, the coins and their proofs, the mutator set, the verified
+    /// point with them) and keeps the rest (the change index, the addresses
+    /// handed out, pending payments, derived keys, and the verified work,
+    /// which is a floor).
+    pub fn restore_chain(&mut self, snapshot: &ChainSnapshot) {
+        if self.state.verified_work.is_none() {
+            self.state.verified_work = self.state.verified.as_ref().map(|v| v.work_since_activation.clone());
+        }
+        self.state.sync = snapshot.sync;
+        self.state.coins = snapshot.coins.clone();
+        self.state.mutator_set = snapshot.mutator_set.clone();
+        self.state.verified = snapshot.verified.clone();
+        let mut wanted = self.state.derived;
+        for coin in &self.state.coins {
+            if let Some(slot) = SCANNED_KEY_TYPES.iter().position(|t| *t as u8 == coin.key_type) {
+                wanted[slot] = wanted[slot].max(coin.key_index + 1 + KEY_GAP);
+            }
+        }
+        self.derive_up_to(wanted);
+        self.reindex();
+    }
+
+    /// The verified work floor.
+    pub fn verified_work(&self) -> Option<String> {
+        self.state.verified_work.clone().or_else(|| self.state.verified.as_ref().map(|v| v.work_since_activation.clone()))
+    }
+
+    /// Carries `old`'s verified work floor and lowest start height into this
+    /// wallet (a rescan's fresh wallet).
+    pub fn keep_chain_floor(&mut self, old: &WalletState) {
+        self.state.verified_work = old.verified_work.clone().or_else(|| old.verified.as_ref().map(|v| v.work_since_activation.clone()));
+        self.state.first_height = match (old.first_height, self.state.first_height) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 
     /// See [`WalletState::rescan_counters`].
@@ -325,9 +409,10 @@ impl LightWallet {
             verified.height == sync.height && verified.hash == sync.hash,
             "the verified block is not the one the wallet synced to"
         );
-        if let Some(earlier) = &self.state.verified {
+        // Against the work floor, which a step back never lowers.
+        if let Some(floor) = self.verified_work() {
             ensure!(
-                work_cmp(&verified.work_since_activation, &earlier.work_since_activation).is_ge(),
+                work_cmp(&verified.work_since_activation, &floor).is_ge(),
                 "the node now serves a chain with less work than the one verified before"
             );
         }
@@ -337,6 +422,7 @@ impl LightWallet {
             work_since_activation: verified.work_since_activation,
         };
         self.state.verified = Some(point.clone());
+        self.state.verified_work = Some(point.work_since_activation.clone());
         Ok(point)
     }
 
@@ -344,7 +430,9 @@ impl LightWallet {
     /// first payment), with the mutator set after it, so membership proofs can
     /// be kept from the first coin on.
     pub fn start_at(&mut self, block: &RpcWalletBlock) -> Result<()> {
-        self.state.sync = Some(Self::sync_point_of(block));
+        let point = Self::sync_point_of(block);
+        self.state.first_height = Some(self.state.first_height.map_or(point.height, |h| h.min(point.height)));
+        self.state.sync = Some(point);
         self.adopt_mutator_set(block)
     }
 
@@ -420,11 +508,10 @@ impl LightWallet {
                     sync.height + 1,
                     sync.height
                 );
-                ensure!(
-                    kernel.header.prev_block_digest == sync.hash,
-                    "block {height} does not follow block {} (reorg or wrong node)",
-                    sync.height
-                );
+                // A distinct error, which the caller answers with a step back.
+                if kernel.header.prev_block_digest != sync.hash {
+                    return Err(NotOnChain { height }.into());
+                }
             } else {
                 ensure!(height == 0, "a wallet without a sync point starts at genesis, got {height}");
             }

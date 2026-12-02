@@ -12,6 +12,8 @@
 
 mod journal;
 mod swaps;
+#[cfg(test)]
+pub(crate) mod test_chain;
 
 pub use swaps::Proving;
 
@@ -79,6 +81,21 @@ impl std::fmt::Display for StateUnreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the wallet's state does not read; rebuild it from the seed")
     }
+}
+
+/// Snapshots of the chain-derived state to step back to after a reorg, and
+/// how many are kept.
+const SNAPSHOTS: &str = "snapshots.json";
+const SNAPSHOTS_KEPT: usize = 8;
+
+/// What following the node's chain did before blocks were applied.
+enum Followed {
+    /// The node's block at the wallet's sync height is the wallet's.
+    Same,
+    /// The wallet stepped back to a kept snapshot, or rescanned.
+    SteppedBack(String),
+    /// The node is behind the wallet: nothing changed.
+    Behind(String),
 }
 
 /// The file whose exclusive lock says which process owns the data folder.
@@ -174,7 +191,125 @@ impl Wallets {
         for name in [STATE, STATE_COPY] {
             write_flushed(&dir, name, &bytes)?;
         }
-        Ok(())
+        self.keep_snapshot(network_id, wallet)
+    }
+
+    /// The kept snapshots, oldest first (a file that does not read counts as none).
+    fn snapshots(&self, network_id: &str) -> Result<Vec<light_core::ChainSnapshot>> {
+        Ok(fs::read(self.dir(network_id)?.join(SNAPSHOTS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
+    }
+
+    /// Keeps a snapshot of the chain-derived state when the sync point or the
+    /// verified point moved (one per sync point, not per save): the last
+    /// `SNAPSHOTS_KEPT`, never rotating out the one of the verified point.
+    fn keep_snapshot(&self, network_id: &str, wallet: &LightWallet) -> Result<()> {
+        let now = wallet.chain_snapshot();
+        if now.sync.is_none() {
+            return Ok(());
+        }
+        let mut kept = self.snapshots(network_id)?;
+        match kept.last_mut() {
+            Some(last) if last.sync == now.sync && last.verified == now.verified => return Ok(()),
+            Some(last) if last.sync == now.sync => *last = now,
+            _ => kept.push(now),
+        }
+        let verified = wallet.state().verified.as_ref().map(|v| (v.height, v.hash));
+        while kept.len() > SNAPSHOTS_KEPT {
+            let oldest = kept.iter().position(|s| s.sync.map(|p| (p.height, p.hash)) != verified).unwrap_or(0);
+            kept.remove(oldest);
+        }
+        write_flushed(&self.dir(network_id)?, SNAPSHOTS, &serde_json::to_vec(&kept)?)
+    }
+
+    /// Before blocks are applied: is the node's block at the wallet's sync
+    /// height the wallet's? When another block stands there, step back to the
+    /// newest snapshot whose block the node still has, or, with none, rescan
+    /// from the block before the lowest height the wallet was started at,
+    /// keeping its counters and its verified-work floor. When the node's tip
+    /// is below the sync height, step back only from an unverified sync point;
+    /// below a verified one the node is behind, and nothing changes. A lower
+    /// tip alone never starts a rescan.
+    fn follow_node(&self, network_id: &str, wallet: &mut LightWallet, tip: u64, node: &dyn Node) -> Result<Followed> {
+        let Some(sync) = wallet.state().sync else { return Ok(Followed::Same) };
+        // Genesis is the network's own, and nodes serve no range from it.
+        if sync.height == 0 {
+            return Ok(Followed::Same);
+        }
+        if tip < sync.height {
+            let verified_here = wallet.state().verified.as_ref().is_some_and(|v| v.height == sync.height && v.hash == sync.hash);
+            if verified_here {
+                return Ok(Followed::Behind(format!("the node's tip {tip} is below block {} that this wallet verified", sync.height)));
+            }
+            return Ok(match self.step_back_to_snapshot(network_id, wallet, tip, node)? {
+                Some(note) => Followed::SteppedBack(note),
+                None => Followed::Behind(format!("the node's tip {tip} is below the wallet's block {}", sync.height)),
+            });
+        }
+        let served = blocks(node, sync.height, sync.height)?;
+        let at = served.first().with_context(|| format!("the node did not serve its block {}", sync.height))?;
+        if at.hash() == sync.hash {
+            return Ok(Followed::Same);
+        }
+        if let Some(note) = self.step_back_to_snapshot(network_id, wallet, tip, node)? {
+            return Ok(Followed::SteppedBack(note));
+        }
+        let first = wallet.state().first_height.unwrap_or(0);
+        let phrase = fs::read_to_string(self.dir(network_id)?.join("phrase")).context("no wallet")?;
+        let mut fresh = LightWallet::from_phrase(phrase.trim(), wallet.network())?;
+        let from = scan_start(&mut fresh, wallet.network(), first, node)?;
+        fresh.keep_counters(wallet.state());
+        fresh.keep_chain_floor(wallet.state());
+        *wallet = fresh;
+        Ok(Followed::SteppedBack(format!("rescanned from block {from}")))
+    }
+
+    /// Restores the newest kept snapshot at or below `tip` whose block the
+    /// node still has at its height.
+    fn step_back_to_snapshot(&self, network_id: &str, wallet: &mut LightWallet, tip: u64, node: &dyn Node) -> Result<Option<String>> {
+        let current = wallet.state().sync;
+        for snapshot in self.snapshots(network_id)?.iter().rev() {
+            let Some(point) = snapshot.sync else { continue };
+            if point.height > tip || Some(point) == current {
+                continue;
+            }
+            let still = point.height == 0 || blocks(node, point.height, point.height)?.first().is_some_and(|b| b.hash() == point.hash);
+            if still {
+                wallet.restore_chain(snapshot);
+                return Ok(Some(format!("stepped back to block {}", point.height)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Applies the blocks the wallet has not seen, up to the node's tip, after
+    /// following the node's chain, and returns the tip. A coin spent in an
+    /// unseen block would make the node refuse a transaction spending it again.
+    fn catch_up(&self, network_id: &str, wallet: &mut LightWallet, node: &dyn Node) -> Result<u64> {
+        anchor_at_genesis(wallet, wallet.state().network)?;
+        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
+        if let Followed::Behind(note) = self.follow_node(network_id, wallet, tip, node)? {
+            bail!("{note}; sync again when the node has caught up");
+        }
+        if tip.saturating_sub(wallet.state().sync.map_or(0, |s| s.height)) > SYNC_STEP {
+            bail!("the wallet is far behind the node; sync it first");
+        }
+        let mut retried = false;
+        let mut from = wallet.state().sync.map_or(0, |s| s.height + 1);
+        while from <= tip {
+            let to = tip.min(from + BATCH - 1);
+            match wallet.apply_blocks(blocks(node, from, to)?) {
+                Ok(_) => from = to + 1,
+                Err(e) if e.downcast_ref::<light_core::NotOnChain>().is_some() && !retried => {
+                    retried = true;
+                    match self.follow_node(network_id, wallet, tip, node)? {
+                        Followed::SteppedBack(_) => from = wallet.state().sync.map_or(0, |s| s.height + 1),
+                        _ => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(tip)
     }
 
     /// The wallet a claim or a refund is built with. Its keys come from the
@@ -275,6 +410,20 @@ impl Wallets {
     pub fn sync(&self, network_id: &str, network: Network, node: &dyn Node) -> Result<Value> {
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
         anchor_at_genesis(&mut wallet, network)?;
+        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
+        // Follow the node's chain before anything else is read or applied.
+        let mut followed = match self.follow_node(network_id, &mut wallet, tip, node)? {
+            Followed::Behind(note) => {
+                return Ok(json!({
+                    "synced_height": wallet.state().sync.map(|s| s.height), "tip": tip, "received": 0, "spent": 0,
+                    "done": false, "verified_height": wallet.state().verified.as_ref().map(|v| v.height),
+                    "verifiable": network == Network::Main, "own_proofs": wallet.state().mutator_set.is_some(),
+                    "proofs_dropped": null, "node_behind": note,
+                }));
+            }
+            Followed::SteppedBack(note) => Some(note),
+            Followed::Same => None,
+        };
         // A wallet saved before it kept its own membership proofs: take the
         // mutator set at its sync point, so proofs are kept from here on.
         if let (None, Some(point)) = (wallet.state().mutator_set.as_ref(), wallet.state().sync) {
@@ -282,19 +431,38 @@ impl Wallets {
                 wallet.adopt_mutator_set(&block)?;
             }
         }
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-        let start = wallet.state().sync.map_or(0, |s| s.height + 1);
-        let end = tip.min(start.saturating_add(SYNC_STEP - 1));
         let (mut received, mut spent) = (0, 0);
         let mut proofs_dropped = None;
-        let mut from = start;
-        while from <= end {
-            let to = end.min(from + BATCH - 1);
-            let report = wallet.apply_blocks(blocks(node, from, to)?)?;
-            received += report.received;
-            spent += report.spent;
-            proofs_dropped = report.proofs_dropped.or(proofs_dropped);
-            from = to + 1;
+        let mut retried = false;
+        loop {
+            let start = wallet.state().sync.map_or(0, |s| s.height + 1);
+            let end = tip.min(start.saturating_add(SYNC_STEP - 1));
+            let mut from = start;
+            let mut mismatch = None;
+            while from <= end {
+                let to = end.min(from + BATCH - 1);
+                match wallet.apply_blocks(blocks(node, from, to)?) {
+                    Ok(report) => {
+                        received += report.received;
+                        spent += report.spent;
+                        proofs_dropped = report.proofs_dropped.or(proofs_dropped);
+                    }
+                    // A parent mismatch while applying: the chain moved under us.
+                    Err(e) if e.downcast_ref::<light_core::NotOnChain>().is_some() && !retried => {
+                        mismatch = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                from = to + 1;
+            }
+            let Some(e) = mismatch else { break };
+            retried = true;
+            match self.follow_node(network_id, &mut wallet, tip, node)? {
+                Followed::SteppedBack(note) => followed = Some(note),
+                // The node still has the wallet's block: what it served is on no chain.
+                _ => return Err(e),
+            }
         }
         let height = wallet.state().sync.map(|s| s.height);
         let done = height.is_some_and(|h| h >= tip);
@@ -306,7 +474,9 @@ impl Wallets {
         // At the tip, check its proof ourselves (main net: the only network
         // with an activation checkpoint compiled in), unless already done.
         let verifiable = network == Network::Main;
-        let already = wallet.state().verified.as_ref().map(|v| v.height) == height;
+        // The hash as well as the height: a sibling block at the verified
+        // height is checked, never taken as verified.
+        let already = wallet.state().verified.as_ref().map(|v| (v.height, v.hash)) == wallet.state().sync.map(|s| (s.height, s.hash));
         if done && verifiable && !already {
             let synced = height.unwrap_or_default();
             let tip_block = rpc::parse_block(&node.call(rpc::get_block_request(synced))?)?;
@@ -323,6 +493,7 @@ impl Wallets {
             "synced_height": height, "tip": tip, "received": received, "spent": spent,
             "done": done, "verified_height": verified_height, "verifiable": verifiable,
             "own_proofs": wallet.state().mutator_set.is_some(), "proofs_dropped": proofs_dropped,
+            "followed": followed,
         }))
     }
 
@@ -331,7 +502,7 @@ impl Wallets {
     /// and proven here, then submitted. The wallet is synced to the tip first.
     pub fn send(&self, network_id: &str, network: Network, to: &str, amount: &str, fee: &str, now_ms: u64, node: &dyn Node) -> Result<Value> {
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
-        catch_up(&mut wallet, node)?;
+        self.catch_up(network_id, &mut wallet, node)?;
         let plan = wallet.plan_spend(amount, fee, now_ms)?;
         let basis = match wallet.own_basis(&plan) {
             Some(own) => own,
@@ -485,23 +656,6 @@ impl Wallets {
     }
 }
 
-/// Applies the blocks the wallet has not seen, up to the node's tip, and
-/// returns the tip. A coin spent in an unseen block would make the node refuse
-/// a transaction that spends it again.
-fn catch_up(wallet: &mut LightWallet, node: &dyn Node) -> Result<u64> {
-    anchor_at_genesis(wallet, wallet.state().network)?;
-    let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-    if tip.saturating_sub(wallet.state().sync.map_or(0, |s| s.height)) > SYNC_STEP {
-        bail!("the wallet is far behind the node; sync it first");
-    }
-    let mut from = wallet.state().sync.map_or(0, |s| s.height + 1);
-    while from <= tip {
-        let to = tip.min(from + BATCH - 1);
-        wallet.apply_blocks(blocks(node, from, to)?)?;
-        from = to + 1;
-    }
-    Ok(tip)
-}
 
 /// Proves the transaction (checking every lock and type script first) and
 /// hands it to the node.
@@ -714,6 +868,46 @@ mod tests {
         assert!(wallets.rebuild("neptune-main", Network::Main, None, &node).is_err(), "a state that reads is never replaced");
         // A network mismatch is no reason to fall back to the seed.
         assert!(wallets.spend_wallet("neptune-main", Network::Testnet(0)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn balance_of(wallets: &Wallets) -> String {
+        wallets.balance("neptune-regtest", test_chain::NETWORK, u64::MAX / 2).unwrap()["balance"]["total"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_replaced_block_is_followed_and_a_lower_tip_steps_back() {
+        use test_chain::{first_key, ChainNode, NETWORK, PHRASE};
+        let root = temp_root();
+        let wallets = Wallets::new(Some(root.clone()));
+        let node = ChainNode::new();
+        node.mine(2);
+        wallets.import("neptune-regtest", NETWORK, PHRASE, 0, &node).unwrap();
+        let key = first_key();
+        node.pay(&[(&key, 7)]);
+        node.mine(1);
+        let synced = wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        assert_eq!((synced["synced_height"].as_u64(), synced["done"].as_bool()), (Some(4), Some(true)), "{synced}");
+        assert_eq!(balance_of(&wallets), "7");
+        // Blocks 3 and 4 lose a block race: the payment of 7 is gone, one of 5 lands instead.
+        node.cut_to(2);
+        node.pay(&[(&key, 5)]);
+        node.mine(2);
+        let synced = wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        assert!(synced["followed"].as_str().is_some_and(|f| f.contains("stepped back") || f.contains("rescanned")), "{synced}");
+        assert_eq!(synced["synced_height"].as_u64(), Some(5));
+        assert_eq!(balance_of(&wallets), "5", "the lost payment is gone, the new one counted");
+        // The next sync is an ordinary one.
+        node.mine(1);
+        let synced = wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        assert!(synced["followed"].is_null(), "{synced}");
+        assert_eq!(balance_of(&wallets), "5");
+        // A lower tip under an unverified sync point steps back to a block the node still has.
+        node.cut_to(3);
+        let synced = wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        assert!(synced.get("node_behind").is_none(), "{synced}");
+        assert!(synced["synced_height"].as_u64().unwrap() <= 3, "{synced}");
+        assert_eq!(balance_of(&wallets), "5", "the payment of 5 is in block 3");
         fs::remove_dir_all(root).unwrap();
     }
 

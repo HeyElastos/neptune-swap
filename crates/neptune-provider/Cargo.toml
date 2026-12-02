@@ -19,3 +19,8 @@ tokio = { version = "1.47", features = ["rt"] }
 
 [dev-dependencies]
 flate2 = "1"
+neptune-mutator-set.workspace = true
+rand = "0.10"
+# Mock blocks for the test chain (light-core's scanner tests use the same).
+neptune-wallet = { workspace = true, features = ["test-helpers"] }
+neptune-consensus = { workspace = true, features = ["test-helpers"] }

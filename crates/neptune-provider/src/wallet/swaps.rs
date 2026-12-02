@@ -14,7 +14,7 @@ use light_core::LightWallet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{blocks, catch_up, prove_and_submit, submit_witness, Node, Wallets, BATCH};
+use super::{blocks, prove_and_submit, submit_witness, Node, Wallets, BATCH};
 
 /// How a lock, claim or refund is proven: here and now (a stdio caller that waits), or on a
 /// background thread the caller follows with `job_status` (the Runtime, which does not wait
@@ -154,7 +154,7 @@ impl Wallets {
             }
         };
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
-        let tip = catch_up(&mut wallet, node)?;
+        let tip = self.catch_up(network_id, &mut wallet, node)?;
         let plan = wallet.plan_spend(amount, fee, now_ms)?;
         // The wallet's own membership proofs when it has them: the node then
         // does not learn which coins fund the lock.
