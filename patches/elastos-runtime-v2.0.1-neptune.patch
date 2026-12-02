@@ -69,19 +69,10 @@ index f96bcf74..3b71342f 100755
  
  /// Reserved names for provider targets that only Runtime invocation can reach.
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-index 471b56d0..ade3ca50 100644
+index 471b56d0..724dc913 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-@@ -59,7 +59,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_bridge(
-     headers: HeaderMap,
- ) -> Response {
-     let authority =
--        match require_runtime_wallet_authority(&state.data_dir, &headers, &[BROWSER_CAPSULE_ID]) {
-+        match require_runtime_wallet_authority(&state.data_dir, &headers, WALLET_BRIDGE_APPS) {
-             Ok(authority) => authority,
-             Err(err) => {
-                 return browser_wallet_cors_response(
-@@ -159,6 +159,23 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
+@@ -159,6 +159,64 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
  
  const BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
  
@@ -102,34 +93,51 @@ index 471b56d0..ade3ca50 100644
 +    })
 +}
 +
++/// Local Neptune development fork: whether the user approved sharing an EVM account with
++/// this app (`account_id`, or any account when `None`) for `origin`, and the grant has
++/// not expired. An app other than the Browser may send a transaction or read a chain only
++/// after that approval, never on its launch token alone.
++pub(super) async fn app_account_access_granted(
++    state: &GatewayState,
++    authority: &RuntimeWalletAuthority,
++    account_id: Option<&str>,
++    origin: Option<&str>,
++) -> bool {
++    let Some(origin) = origin else { return false };
++    let Ok(response) = runtime_wallet_data(
++        state,
++        authority,
++        elastos_wallet_contract::WalletProviderOperationV2::ListApprovals { include_resolved: true },
++    )
++    .await
++    else {
++        return false;
++    };
++    let context = authority.verified_context();
++    let now = now_ts();
++    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
++    response
++        .get("approval_requests")
++        .and_then(|v| v.as_array())
++        .is_some_and(|requests| {
++            requests.iter().any(|request| {
++                let Some(result) = request.get("signed_result") else { return false };
++                str_of(request, "intent").as_deref() == Some("browser_account_access")
++                    && str_of(request, "status").as_deref() == Some("completed")
++                    && str_of(request, "requested_by_actor").as_deref() == Some(context.actor())
++                    && str_of(request, "principal_id").as_deref() == Some(context.principal_id())
++                    && str_of(result, "principal_id").as_deref() == Some(context.principal_id())
++                    && str_of(result, "origin").as_deref() == Some(origin)
++                    && account_id.is_none_or(|id| str_of(result, "account_id").as_deref() == Some(id))
++                    && result.get("grant_expires_at").and_then(|v| v.as_u64()).is_some_and(|t| t > now)
++            })
++        })
++}
++
  fn validate_browser_wallet_page_origin(
      page_url: &str,
      origin: &str,
-@@ -199,10 +216,10 @@ fn validate_browser_wallet_page_origin(
- pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
-     State(state): State<GatewayState>,
-     headers: HeaderMap,
--    Json(input): Json<BrowserWalletSignatureRequest>,
-+    Json(mut input): Json<BrowserWalletSignatureRequest>,
- ) -> Response {
-     let authority =
--        match require_runtime_wallet_authority(&state.data_dir, &headers, &[BROWSER_CAPSULE_ID]) {
-+        match require_runtime_wallet_authority(&state.data_dir, &headers, WALLET_BRIDGE_APPS) {
-             Ok(authority) => authority,
-             Err(err) => {
-                 return browser_wallet_cors_response(
-@@ -211,6 +228,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
-                 );
-             }
-         };
-+    if let Some((page_url, origin)) = pinned_app_page(&authority) {
-+        input.page_url = page_url;
-+        input.origin = Some(origin);
-+    }
-     let context = authority.home_launch_context();
-     let response =
-         match create_browser_wallet_signature_request(&state, &context, &authority, input).await {
-@@ -223,10 +244,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
+@@ -223,10 +281,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -142,7 +150,7 @@ index 471b56d0..ade3ca50 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -235,6 +256,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -235,6 +293,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
                  );
              }
          };
@@ -153,7 +161,7 @@ index 471b56d0..ade3ca50 100644
      let response =
          match create_browser_wallet_account_access_request(&state, &authority, input).await {
              Ok(payload) => Json(payload).into_response(),
-@@ -246,10 +271,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -246,10 +308,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -166,7 +174,7 @@ index 471b56d0..ade3ca50 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -258,6 +283,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -258,6 +320,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
                  );
              }
          };
@@ -177,7 +185,7 @@ index 471b56d0..ade3ca50 100644
      let context = authority.home_launch_context();
      let response = match create_browser_wallet_transaction_request(
          &state, &context, &authority, input,
-@@ -273,10 +302,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -273,10 +339,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
  pub(in crate::api::gateway) async fn browser_app_wallet_read(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -190,7 +198,7 @@ index 471b56d0..ade3ca50 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -285,6 +314,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
+@@ -285,6 +351,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
                  );
              }
          };
@@ -201,7 +209,7 @@ index 471b56d0..ade3ca50 100644
      let context = authority.home_launch_context();
      let response = match browser_wallet_read(&state, &context, &authority, input).await {
          Ok(payload) => Json(payload).into_response(),
-@@ -299,7 +332,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
+@@ -299,7 +369,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
      Json(input): Json<BrowserWalletBroadcastRequest>,
  ) -> Response {
      let authority =
@@ -210,7 +218,7 @@ index 471b56d0..ade3ca50 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -330,10 +363,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -330,10 +400,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
      State(state): State<GatewayState>,
      headers: HeaderMap,
      Path(request_id): Path<String>,
@@ -223,7 +231,7 @@ index 471b56d0..ade3ca50 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -342,6 +375,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -342,6 +412,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
                  );
              }
          };
@@ -234,7 +242,22 @@ index 471b56d0..ade3ca50 100644
      if !is_safe_runtime_id(&request_id) {
          return browser_wallet_cors_response(
              &headers,
-@@ -975,7 +1012,7 @@ fn bind_completed_browser_signature_caller(
+@@ -577,6 +651,14 @@ async fn create_browser_wallet_transaction_request(
+             "Browser transactions require an EVM wallet account".to_string(),
+         ));
+     }
++    if authority.verified_context().actor() != BROWSER_CAPSULE_ID
++        && !app_account_access_granted(state, authority, Some(&account_id), input.origin.as_deref()).await
++    {
++        return Err((
++            StatusCode::FORBIDDEN,
++            "share this account with the app in Wallet first".to_string(),
++        ));
++    }
+     let stable_request = serde_json::json!({
+         "method": method.clone(),
+         "params": input.params.clone(),
+@@ -975,7 +1057,7 @@ fn bind_completed_browser_signature_caller(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -243,7 +266,7 @@ index 471b56d0..ade3ca50 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1036,7 +1073,7 @@ fn browser_account_access_request_payload<'a>(
+@@ -1036,7 +1118,7 @@ fn browser_account_access_request_payload<'a>(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -252,7 +275,7 @@ index 471b56d0..ade3ca50 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1283,7 +1320,7 @@ async fn browser_wallet_approval_status(
+@@ -1283,7 +1365,7 @@ async fn browser_wallet_approval_status(
                      .get("requested_by_actor")
                      .or_else(|| request.get("capsule_id"))
                      .and_then(|value| value.as_str())
@@ -262,7 +285,7 @@ index 471b56d0..ade3ca50 100644
          .ok_or_else(|| {
              (
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
-index 54f148d8..7865f4cf 100644
+index 54f148d8..261ccbd5 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
 @@ -2,6 +2,9 @@
@@ -275,7 +298,7 @@ index 54f148d8..7865f4cf 100644
  #[cfg(not(test))]
  const BROWSER_WALLET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
  #[cfg(test)]
-@@ -13,6 +16,35 @@ pub(super) async fn browser_wallet_read(
+@@ -13,6 +16,38 @@ pub(super) async fn browser_wallet_read(
      authority: &RuntimeWalletAuthority,
      input: BrowserWalletReadRequest,
  ) -> Result<serde_json::Value, (StatusCode, String)> {
@@ -286,6 +309,9 @@ index 54f148d8..7865f4cf 100644
 +    if authority.verified_context().actor() != BROWSER_CAPSULE_ID {
 +        if !APP_CHAIN_READS.contains(&input.method.trim()) {
 +            return Err((StatusCode::BAD_REQUEST, format!("{} is not a chain read this app may make", input.method.trim())));
++        }
++        if !app_account_access_granted(state, authority, None, input.origin.as_deref()).await {
++            return Err((StatusCode::FORBIDDEN, "share an account with the app in Wallet first".to_string()));
 +        }
 +        let request_id = browser_effect_request_id("chain-read", input.method.trim());
 +        let audit = |event_type, result, decision| BrowserEffectAuditInput {
