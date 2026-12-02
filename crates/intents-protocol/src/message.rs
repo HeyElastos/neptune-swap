@@ -451,6 +451,16 @@ pub fn may_reveal(chain: Chain, other_refund_at: u64, now: u64) -> bool {
     now.saturating_add(chain.claim_margin_secs()) <= other_refund_at
 }
 
+/// The clock a reveal is judged by, in both roles: the later of the other chain's latest
+/// block time (an endpoint may lag) and the computer's (which may lag too).
+pub fn reveal_clock(chain_now: u64, local_now: u64) -> u64 {
+    chain_now.max(local_now)
+}
+
+/// An endpoint whose latest block is older than this, against the computer's clock, is
+/// behind: nothing is counted or revealed on its view (far below every claim margin).
+pub const MAX_VIEW_AGE_SECS: u64 = 300;
+
 fn check_hash_lock(hash_lock: &Option<String>) -> Result<(), Error> {
     hash_lock.as_deref().map_or(Ok(()), |h| check_hex("hash_lock", h, 64))
 }

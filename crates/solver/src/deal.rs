@@ -19,7 +19,7 @@ use ed25519_dalek::SigningKey;
 use evm_htlc::{decode_lock, hex, parse_address, parse_hex, parse_word, Address, LockView, Word, HTLC_ADDRESS};
 use evm_signer::{Node, Wallet};
 use intents_protocol::{
-    asset_row, decode, may_reveal, other_refund_at, Accept, Amount, Chain, Decoded, EvmLocked, Intent, Message, Net, NptLocked, Offer, Quote,
+    asset_row, decode, may_reveal, other_refund_at, reveal_clock, MAX_VIEW_AGE_SECS, NPT_SETTLED_DEPTH, Accept, Amount, Chain, Decoded, EvmLocked, Intent, Message, Net, NptLocked, Offer, Quote,
     Signed, NEPTUNE_SETTLE_SECS, NPT_FEE, NPT_MIN_DEPTH, NPT_NEVER_LANDED_MS, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -346,8 +346,17 @@ impl Deal {
                 self.line = "the user never locked".into();
             }
             Stage::AwaitClaim => self.await_claim(c)?,
-            Stage::AwaitEvm | Stage::ClaimEvm if now * 1000 >= self.neptune_refund_ms && !self.claim_sent => {
+            Stage::AwaitEvm | Stage::ClaimEvm if now * 1000 >= self.neptune_refund_ms => {
                 let swap_id = self.swap_id.clone().context("no NPT lock")?;
+                // Our claim may have landed: a `Claimed` log of our lock means the trade
+                // completed, and the NPT is the user's to claim. Read before any refund.
+                if self.claim_sent {
+                    if let Some(id) = self.evm_id {
+                        if matches!(self.log_block(c, b"Claimed(bytes32,bytes32)", &id), Ok(Some(_))) {
+                            return self.claim_evm(c).map(|_| None);
+                        }
+                    }
+                }
                 // No lock in the provider's book by the refund time: none went out, and none
                 // can now (`htlc_lock` takes no refund time in the past).
                 let status = c.neptune.call("htlc_status", json!({ "swap_id": swap_id }))?;
@@ -366,6 +375,15 @@ impl Deal {
                     } else {
                         self.line = "our NPT lock is not on chain; waiting before refunding".into();
                     }
+                    return Ok(None);
+                }
+                // Spent already (the user's claim, or a refund that went out before): nothing
+                // to send, the deal ends on what the chain shows.
+                let spent = c.neptune.call("htlc_spent", json!({ "swap_id": swap_id }))?;
+                if spent["spent"] == true {
+                    self.submitted = Some((now, false));
+                    self.stage = Stage::Settling;
+                    self.line = if spent["by_claim"] == true { "the user claimed the NPT".into() } else { "NPT refund found on chain".into() };
                     return Ok(None);
                 }
                 c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
@@ -401,9 +419,20 @@ impl Deal {
             self.stage = Stage::Settling;
             self.line = "the user claimed; NPT claim submitted".into();
         } else if c.evm.now()? >= self.evm_refund_after {
-            c.evm.send(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::refund(&id))?;
-            self.stage = Stage::Done;
-            self.line = "the user never claimed; EVM lock refunded".into();
+            // Spent already (our refund, or anyone's on our behalf): done once its `Refunded`
+            // log is deep; never sent twice.
+            if lock_view(c.evm, &id)?.spent {
+                match self.log_block(c, b"Refunded(bytes32)", &id)? {
+                    Some(at) if self.deep(c, at)? => {
+                        self.stage = Stage::Done;
+                        self.line = "the user never claimed; EVM lock refunded (confirmed)".into();
+                    }
+                    _ => self.line = "EVM refund in a block; waiting for confirmations".into(),
+                }
+                return Ok(());
+            }
+            c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::refund(&id))?;
+            self.line = "the user never claimed; EVM refund sent".into();
         }
         Ok(())
     }
@@ -417,12 +446,15 @@ impl Deal {
         } else {
             c.neptune.call("htlc_spent", json!({ "swap_id": self.swap_id }))?
         };
-        if spent["spent"] == true {
+        if spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) < NPT_SETTLED_DEPTH {
+            self.line = "the NPT spend is in a block; waiting for it to settle".into();
+        } else if spent["spent"] == true {
             self.stage = Stage::Done;
             self.line = match (claim, spent["by_claim"] == true) {
                 (true, true) => "NPT claimed (on chain)".into(),
                 (true, false) => "the NPT lock was refunded to the user, not claimed by us".into(),
-                (false, _) => "NPT refunded (on chain)".into(),
+                (false, true) => "the user claimed the NPT (on chain)".into(),
+                (false, false) => "NPT refunded (on chain)".into(),
             };
         } else if now > at + 20 * 60 {
             // Not landed: back to the step that submits it.
@@ -436,20 +468,38 @@ impl Deal {
     /// secret) once deep enough and while there is time.
     fn claim_evm(&mut self, c: &Chains) -> Result<()> {
         let id = self.evm_id.context("no EVM lock")?;
-        let view = lock_view(c.evm, &id)?;
         if self.claim_sent {
-            if view.spent {
-                self.stage = Stage::Done;
-                self.line = "claimed on the EVM chain".into();
+            // The secret may be public: done only once our claim's `Claimed` log is deep.
+            if let Some(at) = self.log_block(c, b"Claimed(bytes32,bytes32)", &id)? {
+                if self.deep(c, at)? {
+                    self.stage = Stage::Done;
+                    self.line = "claimed on the EVM chain (confirmed)".into();
+                } else {
+                    self.line = "our EVM claim is in a block; waiting for confirmations".into();
+                }
                 return Ok(());
             }
-            let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
-            let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
-            c.evm.send(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
-            self.stage = Stage::Done;
-            self.line = "claimed on the EVM chain (again)".into();
+            let view = lock_view(c.evm, &id)?;
+            if view.spent {
+                // Spent with no `Claimed` log: refunded by the user. Never claimed by us; the
+                // NPT comes back at its refund time (the refund arm).
+                self.line = "the user's EVM lock was refunded, not claimed; our NPT comes back at its refund time".into();
+                return Ok(());
+            }
+            // Not landed: sent again only while it is still safe to reveal.
+            match self.reveal_ok(c, view.refund_after)? {
+                Some(true) => {
+                    let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
+                    let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
+                    c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
+                    self.line = "our EVM claim did not land; sent again".into();
+                }
+                Some(false) => self.line = "our EVM claim did not land in time; our NPT comes back at its refund time".into(),
+                None => self.line = "the EVM endpoint is behind the clock; waiting".into(),
+            }
             return Ok(());
         }
+        let view = lock_view(c.evm, &id)?;
         let accept = self.accept()?;
         let give = &self.intent.body.give;
         let hash_lock = parse_word(self.quote.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
@@ -480,20 +530,52 @@ impl Deal {
             self.line = "the user's EVM lock is good; waiting for confirmations".into();
             return Ok(());
         }
-        if !may_reveal(self.intent.body.other_chain(), view.refund_after, c.evm.now()?) {
-            self.line = "too late to claim safely; waiting for the NPT refund".into();
-            self.stage = Stage::AwaitEvm;
-            return Ok(());
+        match self.reveal_ok(c, view.refund_after)? {
+            None => {
+                self.line = "the EVM endpoint is behind the clock; waiting".into();
+                return Ok(());
+            }
+            Some(false) => {
+                self.line = "too late to claim safely; waiting for the NPT refund".into();
+                self.stage = Stage::AwaitEvm;
+                return Ok(());
+            }
+            Some(true) => {}
         }
         let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
         let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
         self.claim_sent = true;
-        // Kept before the secret goes out: from here the deal never refunds its NPT.
+        // Kept before the secret goes out: from here a refund first looks for our claim.
         self.save(c)?;
-        c.evm.send(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
-        self.stage = Stage::Done;
-        self.line = "claimed on the EVM chain; the user claims the NPT next".into();
+        c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
+        self.line = "EVM claim sent; waiting for it to land".into();
         Ok(())
+    }
+
+    /// Whether revealing now is safe: `None` when the endpoint's latest block is older than
+    /// `MAX_VIEW_AGE_SECS` against the computer's clock (nothing is judged on such a view),
+    /// else `may_reveal` on the later of the two clocks.
+    fn reveal_ok(&self, c: &Chains, refund_after: u64) -> Result<Option<bool>> {
+        let (chain_now, local) = (c.evm.now()?, now_secs());
+        if chain_now.saturating_add(MAX_VIEW_AGE_SECS) < local {
+            return Ok(None);
+        }
+        Ok(Some(may_reveal(self.intent.body.other_chain(), refund_after, reveal_clock(chain_now, local))))
+    }
+
+    /// The block of the newest `event` log of lock `id` in the swap contract, if any.
+    fn log_block(&self, c: &Chains, event: &[u8], id: &Word) -> Result<Option<u64>> {
+        let from = match self.evm_from_block {
+            Some(from) => from,
+            None => c.evm.block_number()?.saturating_sub(evm_htlc::LOG_PAGE * 45),
+        };
+        let logs = c.evm.logs(&HTLC_ADDRESS, &evm_htlc::keccak(event), id, from)?;
+        Ok(logs.iter().filter(|l| l.address == HTLC_ADDRESS).filter_map(|l| l.block).max())
+    }
+
+    /// Whether a log in block `at` has the other chain's confirmations under it.
+    fn deep(&self, c: &Chains, at: u64) -> Result<bool> {
+        Ok(c.evm.block_number()?.saturating_sub(at) + 1 >= self.intent.body.other_chain().confirmations())
     }
 }
 
@@ -638,6 +720,21 @@ mod tests {
         assert!(std::fs::read_to_string(sent.data.join("ops")).unwrap().contains("htlc_refund"));
         for p in [never, sent] {
             std::fs::remove_dir_all(p.data).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_neptune_claim_counts_only_once_it_has_settled() {
+        let evm = Node::local("http://127.0.0.1:1").unwrap();
+        let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
+        for (name, depth, done) in [("shallow", 1, false), ("settled", NPT_SETTLED_DEPTH, true)] {
+            let spent = format!(r#"{{"found":true,"spent":true,"by_claim":true,"depth":{depth},"tip":9}}"#);
+            let provider = fake_provider(name, "{}", &spent);
+            let mut deal = a_deal();
+            (deal.stage, deal.submitted) = (Stage::Settling, Some((now_secs(), true)));
+            deal.settle(&Chains { neptune: &provider, evm: &evm, wallet: &wallet }, now_secs()).unwrap();
+            assert_eq!(deal.stage == Stage::Done, done, "{name}: {}", deal.line);
+            std::fs::remove_dir_all(provider.data).unwrap();
         }
     }
 

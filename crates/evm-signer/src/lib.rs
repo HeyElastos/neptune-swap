@@ -119,6 +119,15 @@ impl Node {
     /// Signs and sends a call; returns the transaction hash after the receipt
     /// shows success.
     pub fn send(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<Receipt> {
+        let hash = self.broadcast(wallet, to, value, data)?;
+        let receipt = self.wait_receipt(&hash)?;
+        ensure!(receipt.ok, "transaction {hash} reverted");
+        Ok(receipt)
+    }
+
+    /// Signs and hands a call to the node; returns its hash as soon as the node has it, without
+    /// waiting for a block (whoever needs it to land watches the chain).
+    pub fn broadcast(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<String> {
         let from = hex(&wallet.address);
         let nonce = quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)? as u64;
         let gas_price = quantity(&self.call("eth_gasPrice", json!([]))?)?;
@@ -126,10 +135,7 @@ impl Node {
         let gas = quantity(&self.call("eth_estimateGas", estimate)?)? as u64;
         let raw = wallet.sign_legacy(&Legacy { nonce, gas_price, gas: gas + gas / 5, to: *to, value, data, chain_id: self.chain_id()? })?;
         let hash = self.call("eth_sendRawTransaction", json!([hex(&raw)]))?;
-        let hash = hash.as_str().context("no transaction hash")?.to_string();
-        let receipt = self.wait_receipt(&hash)?;
-        ensure!(receipt.ok, "transaction {hash} reverted");
-        Ok(receipt)
+        Ok(hash.as_str().context("no transaction hash")?.to_string())
     }
 
     pub fn wait_receipt(&self, hash: &str) -> Result<Receipt> {
