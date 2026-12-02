@@ -108,7 +108,6 @@ fn main() -> Result<()> {
     let chain_id = evm.chain_id()?;
     ensure!(height < 1_000_000 && matches!(chain_id, 8453 | 31337), "test networks only: chain {chain_id} at height {height} looks public");
     let chains = Chains { neptune: &neptune, evm: &evm, wallet: &wallet };
-    println!("solver {me}\n  NPT {} · EVM {}", neptune.balance()?, evm_htlc::hex(&wallet.address));
 
     let carrier = Carrier::connect(&config.coords, "neptune-swap", &format!("solver-{}", &me[me.len() - 8..]), "Neptune Swap solver (test networks)", Duration::from_secs(280))?;
     carrier.join(offers_topic)?;
@@ -127,6 +126,12 @@ fn main() -> Result<()> {
             println!("resuming deal {}…: {}", &deal.intent_digest()[..12], deal.line);
             deals.insert(deal.intent_digest().to_string(), deal);
         }
+    }
+    // Informative only, and after the open deals are loaded: a wallet that
+    // cannot sync must not keep the deals from being driven.
+    match neptune.balance() {
+        Ok(npt) => println!("solver {me}\n  NPT {npt} · EVM {}", evm_htlc::hex(&wallet.address)),
+        Err(e) => eprintln!("solver {me}: the NPT balance is unknown ({e:#}); open deals are driven anyway"),
     }
     // What the journal holds for each deal: a deal that changed is kept again.
     let mut saved: HashMap<String, serde_json::Value> = HashMap::new();

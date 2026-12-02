@@ -423,10 +423,10 @@ index 54f148d8..261ccbd5 100644
          .await
          .map_err(|_| {
 diff --git a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-index c6742ea3..072c6997 100644
+index c6742ea3..2423f29b 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-@@ -1602,6 +1602,337 @@ pub(super) async fn gateway_library_events_stream(
+@@ -1602,6 +1602,350 @@ pub(super) async fn gateway_library_events_stream(
      response
  }
  
@@ -568,9 +568,20 @@ index c6742ea3..072c6997 100644
 +    };
 +    let network = field("network");
 +    let short = |id: &str| id.chars().take(8).collect::<String>();
-+    Some(match op {
++    // Wallet shows at most 2048 characters, and a Neptune address is longer:
++    // its start and end, as the app shows it. The approval itself is bound to
++    // the whole address (in the key).
++    let shown = |address: &str| {
++        let chars: Vec<char> = address.chars().collect();
++        if chars.len() <= 64 {
++            address.to_string()
++        } else {
++            format!("{}…{}", chars[..28].iter().collect::<String>(), chars[chars.len() - 16..].iter().collect::<String>())
++        }
++    };
++    let ask = match op {
 +        "wallet_send" => NeptuneAsk {
-+            text: format!("Neptune Swap: send {} NPT (fee {}) to {} on {network}.", field("amount"), field("fee"), field("to")),
++            text: format!("Neptune Swap: send {} NPT (fee {}) to {} on {network}.", field("amount"), field("fee"), shown(&field("to"))),
 +            key: format!("send|{network}|{}|{}|{}", field("to"), field("amount"), field("fee")),
 +            once: true,
 +            lasts_secs: 10 * 60,
@@ -607,7 +618,9 @@ index c6742ea3..072c6997 100644
 +            lasts_secs: 10 * 60,
 +        },
 +        _ => return None,
-+    })
++    };
++    // Never longer than Wallet takes, whatever the request holds.
++    (ask.text.len() <= 2000).then_some(ask)
 +}
 +
 +fn neptune_secret_key(network: &str, swap_id: &str) -> String {
@@ -764,7 +777,7 @@ index c6742ea3..072c6997 100644
  pub(super) async fn gateway_provider_proxy(
      State(state): State<GatewayState>,
      Path((scheme, op)): Path<(String, String)>,
-@@ -1702,6 +2033,35 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1702,6 +2046,35 @@ pub(super) async fn gateway_provider_proxy(
                      .into_response()
              }
          },
@@ -800,7 +813,7 @@ index c6742ea3..072c6997 100644
          _ => return (StatusCode::NOT_FOUND, "Gateway provider not found").into_response(),
      };
      let required = match require_home_launch_token_binding(&state.data_dir, &headers, allowed_apps)
-@@ -1727,6 +2087,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1727,6 +2100,11 @@ pub(super) async fn gateway_provider_proxy(
      /* The verified capsule behind the launch token: model runs are bound and
      audited to it, never to a fixed name. */
      let launch_capsule_id = required.launch_context.executable_actor.clone();
@@ -812,7 +825,7 @@ index c6742ea3..072c6997 100644
      if scheme == "net" && matches!(op.as_str(), "http" | "connect" | "resolve" | "stream") {
          return (
              StatusCode::GONE,
-@@ -1757,6 +2122,13 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1757,6 +2135,13 @@ pub(super) async fn gateway_provider_proxy(
              Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
          }
      };
@@ -826,7 +839,7 @@ index c6742ea3..072c6997 100644
      if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
          return (
              StatusCode::BAD_REQUEST,
-@@ -1839,6 +2211,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1839,6 +2224,11 @@ pub(super) async fn gateway_provider_proxy(
                  }
              }
          }
@@ -838,7 +851,7 @@ index c6742ea3..072c6997 100644
      } else {
          request["op"] = serde_json::Value::String(op.clone());
      }
-@@ -4647,3 +5024,87 @@ mod tests {
+@@ -4647,3 +5037,91 @@ mod tests {
          }
      }
  }
@@ -911,6 +924,10 @@ index c6742ea3..072c6997 100644
 +        let send = json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "5", "fee": "0.05"});
 +        let ask = neptune_ask("wallet_send", &send, 0).unwrap();
 +        assert!(ask.text.contains("send 5 NPT") && ask.text.contains("nolgam1abc") && ask.text.contains("neptune-main"));
++        // A real Neptune address is thousands of characters: shown by its ends, bound whole.
++        let long = format!("nolgar1{}", "q".repeat(4000));
++        let ask_long = neptune_ask("wallet_send", &json!({"network": "neptune-main", "to": long, "amount": "5", "fee": "0.05"}), 0).unwrap();
++        assert!(ask_long.text.len() < 200 && ask_long.key.contains(&long));
 +        assert!(ask.once && !ask.text.chars().any(char::is_control), "one line, used once");
 +        // Another amount or address is another approval.
 +        let more = json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "50", "fee": "0.05"});

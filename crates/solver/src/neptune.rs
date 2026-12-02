@@ -41,14 +41,22 @@ impl Provider {
         Ok(reply.get("data").cloned().unwrap_or(Value::Null))
     }
 
-    /// Syncs until the wallet is at the node's tip.
+    /// Syncs until the wallet is at the node's tip, for as long as each call
+    /// moves it on; five calls in a row without progress end it.
     pub fn sync(&self) -> Result<()> {
-        for _ in 0..200 {
-            if self.call("wallet_sync", json!({}))?["done"] == true {
+        let (mut last, mut stalled) = (None, 0);
+        loop {
+            let step = self.call("wallet_sync", json!({}))?;
+            if step["done"] == true {
                 return Ok(());
             }
+            let height = step["synced_height"].as_u64();
+            stalled = if height > last { 0 } else { stalled + 1 };
+            last = height.max(last);
+            if stalled >= 5 {
+                bail!("the wallet does not catch up with its node");
+            }
         }
-        bail!("the wallet does not catch up with its node")
     }
 
     /// Total balance in NPT, as the provider prints it.
