@@ -242,7 +242,15 @@ async fn save(token: &str, network: &str, swap: &Swap) -> Result<(), String> {
 
 async fn provider(op: &str, network: &str, mut body: Value, token: &str) -> Result<Value, String> {
     body["network"] = json!(network);
-    runtime::provider(op, &body, token).await.map_err(|e| e.message)
+    runtime::provider(op, &body, token).await.map_err(|e| {
+        // A lock or a swap secret waits for the user's approval in elastOS
+        // Wallet; the swap asks again on its next pass.
+        if e.code == "approval_pending" {
+            "Approve this step in elastOS Wallet to continue the swap.".to_string()
+        } else {
+            e.message
+        }
+    })
 }
 
 /// The Wallet account for this swap's Base side: the one it was accepted with.

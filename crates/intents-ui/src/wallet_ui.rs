@@ -249,7 +249,28 @@ async fn call(weak: &Weak<AppWindow>, page: &Shared, op: &str, mut body: Value) 
     let network = network(&app).ok_or("No Neptune network is set up on this Home yet.")?;
     drop(app);
     body["network"] = json!(network);
-    runtime::provider(op, &body, &token).await.map_err(|e| e.message)
+    // A payment, a new seed or an import waits for the user's approval in
+    // elastOS Wallet (the gateway asks there, not this page).
+    let mut waited = 0;
+    loop {
+        match runtime::provider(op, &body, &token).await {
+            Err(e) if e.code == "approval_pending" && waited < 600 => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_wallet_notice("Approve this in elastOS Wallet.".into());
+                }
+                runtime::sleep_ms(2_000).await;
+                waited += 2;
+            }
+            other => {
+                if let Some(app) = weak.upgrade() {
+                    if waited > 0 {
+                        app.set_wallet_notice(SharedString::new());
+                    }
+                }
+                return other.map_err(|e| e.message);
+            }
+        }
+    }
 }
 
 fn fail(weak: &Weak<AppWindow>, message: String) {
