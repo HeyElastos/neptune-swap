@@ -132,11 +132,13 @@ impl Wallets {
     }
 
     /// An existing seed. It scans from `from_height` (the block before its
-    /// first payment, or 0 to scan from genesis).
+    /// first payment, or 0 or 1 to scan the whole chain from block 1).
     pub fn import(&self, network_id: &str, network: Network, phrase: &str, from_height: u64, node: &dyn Node) -> Result<Value> {
         let phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut wallet = LightWallet::from_phrase(&phrase, network)?;
-        if from_height > 0 {
+        if from_height <= 1 {
+            anchor_at_genesis(&mut wallet, network)?;
+        } else {
             let before = blocks(node, from_height - 1, from_height - 1)?;
             let block = before.first().context("the node has no block before that height")?;
             wallet.start_at(block)?;
@@ -153,6 +155,7 @@ impl Wallets {
     /// Applies up to `SYNC_STEP` blocks after the sync point.
     pub fn sync(&self, network_id: &str, network: Network, node: &dyn Node) -> Result<Value> {
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
+        anchor_at_genesis(&mut wallet, network)?;
         // A wallet saved before it kept its own membership proofs: take the
         // mutator set at its sync point, so proofs are kept from here on.
         if let (None, Some(point)) = (wallet.state().mutator_set.as_ref(), wallet.state().sync) {
@@ -363,6 +366,7 @@ impl Wallets {
 /// returns the tip. A coin spent in an unseen block would make the node refuse
 /// a transaction that spends it again.
 fn catch_up(wallet: &mut LightWallet, node: &dyn Node) -> Result<u64> {
+    anchor_at_genesis(wallet, wallet.state().network)?;
     let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
     if tip.saturating_sub(wallet.state().sync.map_or(0, |s| s.height)) > SYNC_STEP {
         bail!("the wallet is far behind the node; sync it first");
@@ -398,6 +402,18 @@ fn submit_witness(
         .map_err(|e| anyhow::anyhow!(e))?;
     if !rpc::parse_submitted(&node.call(rpc::submit_transaction_request(rpc_transaction))?)? {
         bail!("the node did not accept the transaction");
+    }
+    Ok(())
+}
+
+/// A wallet with no sync point starts at the network's genesis block, taken
+/// from the pinned constants: nodes serve no block range that starts at
+/// genesis, so a scan "from the beginning" asks from block 1. Also repairs a
+/// wallet saved by an import from height 0 before this rule.
+fn anchor_at_genesis(wallet: &mut LightWallet, network: Network) -> Result<()> {
+    if wallet.state().sync.is_none() {
+        let genesis = light_core::neptune_consensus::block::Block::genesis(network);
+        wallet.start_at(&light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock::from(&genesis))?;
     }
     Ok(())
 }

@@ -654,7 +654,7 @@ component WalletCard inherits VerticalLayout {
     }
     if root.state == "import": Field {
         label: "Scan from block";
-        placeholder: "0 scans from the first block";
+        placeholder: "Empty or 0 scans the whole chain";
         text <=> root.import-height;
     }
     if root.state == "import": HorizontalLayout {

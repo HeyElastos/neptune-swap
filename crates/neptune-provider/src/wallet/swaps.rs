@@ -398,9 +398,10 @@ impl Wallets {
     }
 }
 
-/// Searches blocks `from..=tip` for the note's coin.
+/// Searches blocks `from..=tip` for the note's coin (never block 0: genesis
+/// holds no lock, and nodes serve no range that starts there).
 fn find(note: &HtlcNote, from: u64, tip: u64, node: &dyn Node) -> Result<Option<Located>> {
-    let mut start = from;
+    let mut start = from.max(1);
     while start <= tip {
         let end = tip.min(start + BATCH - 1);
         if let Some(at) = locate(note, &blocks(node, start, end)?) {
