@@ -72,6 +72,10 @@ pub fn wire(app: &AppWindow, token: Option<String>) {
         app.on_wallet_import(move || spawn(import(weak.clone(), page.clone())));
     }
     {
+        let (weak, page) = (app.as_weak(), page.clone());
+        app.on_wallet_rebuild(move || spawn(rebuild(weak.clone(), page.clone())));
+    }
+    {
         let (weak, page) = on(&page);
         app.on_wallet_phrase_done(move || {
             let app = weak.unwrap();
@@ -270,9 +274,9 @@ async fn load(weak: Weak<AppWindow>, page: Shared) {
             }
             sync(weak, page).await;
         }
-        Ok(_) => {
+        Ok(status) => {
             if let Some(app) = weak.upgrade() {
-                app.set_wallet_state("none".into());
+                app.set_wallet_state(if status["rebuild"] == true { "rebuild" } else { "none" }.into());
             }
         }
         Err(message) => {
@@ -281,6 +285,32 @@ async fn load(weak: Weak<AppWindow>, page: Shared) {
             }
             fail(&weak, message);
         }
+    }
+}
+
+/// Rebuilds a damaged wallet state from the seed, then syncs.
+async fn rebuild(weak: Weak<AppWindow>, page: Shared) {
+    let Some(app) = weak.upgrade() else { return };
+    let height = app.get_wallet_import_height().trim().to_string();
+    let from_height = if height.is_empty() { None } else {
+        match height.parse::<u64>() {
+            Ok(h) => Some(h),
+            Err(_) => return app.set_wallet_error("The block height is a whole number.".into()),
+        }
+    };
+    app.set_wallet_busy(true);
+    app.set_wallet_error(SharedString::new());
+    drop(app);
+    match call(&weak, &page, "wallet_rebuild", json!({ "from_height": from_height })).await {
+        Ok(rebuilt) => {
+            show_address(&weak, &page, rebuilt["address"].as_str().unwrap_or_default());
+            if let Some(app) = weak.upgrade() {
+                app.set_wallet_busy(false);
+                app.set_wallet_state("ready".into());
+            }
+            sync(weak, page).await;
+        }
+        Err(message) => fail(&weak, message),
     }
 }
 

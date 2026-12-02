@@ -6,7 +6,9 @@
 //! - `phrase`: the 18 seed words, owner-only (0600). **Plain text: development
 //!   only.** Main net needs it sealed (elastOS key provider or a passphrase).
 //! - `state.json`: light-core's `WalletState` (coins, sync point). Private, but
-//!   it cannot spend.
+//!   it cannot spend. `state.copy.json` is a second copy, read when
+//!   `state.json` does not; when neither reads, claims and refunds are built
+//!   from the seed and the wallet can be rebuilt from it (`rebuild`).
 
 mod journal;
 mod swaps;
@@ -61,6 +63,22 @@ pub struct Wallets {
     /// The exclusive lock on the data folder, taken at the first operation
     /// that touches the folder and held for the life of the process.
     folder_lock: std::sync::Mutex<Option<fs::File>>,
+}
+
+/// The wallet's state file and its second copy.
+const STATE: &str = "state.json";
+const STATE_COPY: &str = "state.copy.json";
+
+/// Neither the state file nor its copy reads (missing or cut short): the
+/// wallet can be rebuilt from its seed, and claims and refunds are built from
+/// the seed meanwhile.
+#[derive(Debug)]
+pub struct StateUnreadable;
+
+impl std::fmt::Display for StateUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the wallet's state does not read; rebuild it from the seed")
+    }
 }
 
 /// The file whose exclusive lock says which process owns the data folder.
@@ -119,16 +137,79 @@ impl Wallets {
         let Ok(phrase) = fs::read_to_string(dir.join("phrase")) else {
             return Ok(None);
         };
-        let state: WalletState =
-            serde_json::from_slice(&fs::read(dir.join("state.json")).context("wallet state is missing")?)?;
+        let (state, from_copy) = self.read_state(&dir)?;
         if state.network != network {
             bail!("the stored wallet is for another network");
         }
-        Ok(Some(LightWallet::resume(phrase.trim(), state)?))
+        let mut wallet = LightWallet::resume(phrase.trim(), state)?;
+        if from_copy {
+            // The copy may be a step behind: no change key or address it does
+            // not know as used is handed out again.
+            wallet.move_counters_past_coins();
+        }
+        Ok(Some(wallet))
     }
 
+    /// `state.json`, or its copy when it does not read (the flag says so).
+    /// When neither reads, the error carries [`StateUnreadable`].
+    fn read_state(&self, dir: &Path) -> Result<(WalletState, bool)> {
+        let parse = |name: &str| -> Result<WalletState> {
+            let bytes = fs::read(dir.join(name)).with_context(|| format!("{name} is missing"))?;
+            serde_json::from_slice(&bytes).with_context(|| format!("{name} does not parse"))
+        };
+        match parse(STATE) {
+            Ok(state) => Ok((state, false)),
+            Err(first) => match parse(STATE_COPY) {
+                Ok(state) => Ok((state, true)),
+                Err(second) => Err(anyhow::anyhow!("{first:#}; {second:#}").context(StateUnreadable)),
+            },
+        }
+    }
+
+    /// The state, then the same bytes as its second copy, each whole and on
+    /// disk before it takes its name.
     fn save_state(&self, network_id: &str, wallet: &LightWallet) -> Result<()> {
-        write_flushed(&self.dir(network_id)?, "state.json", &serde_json::to_vec(wallet.state())?)
+        let dir = self.dir(network_id)?;
+        let bytes = serde_json::to_vec(wallet.state())?;
+        for name in [STATE, STATE_COPY] {
+            write_flushed(&dir, name, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// The wallet a claim or a refund is built with. Its keys come from the
+    /// seed and the lock's place from the node, so when the state does not
+    /// read, the seed is enough. A wallet built so is never saved: it knows no
+    /// coins and no sync point, and saving it would hide the rebuild.
+    fn spend_wallet(&self, network_id: &str, network: Network) -> Result<(LightWallet, bool)> {
+        match self.load(network_id, network) {
+            Ok(Some(wallet)) => Ok((wallet, true)),
+            Ok(None) => bail!("no wallet"),
+            Err(e) if e.downcast_ref::<StateUnreadable>().is_some() => {
+                let phrase = fs::read_to_string(self.dir(network_id)?.join("phrase")).context("no wallet")?;
+                Ok((LightWallet::from_phrase(phrase.trim(), network)?, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rebuilds the state of a wallet whose state does not read, from its
+    /// seed; the seed, the swap file and the journal stay. The scan starts
+    /// after block `from_height - 1`, or at block 1 (from the network's own
+    /// genesis block) with no height; sync then scans to the tip, moving the
+    /// change index and the addresses handed out past every key it sees. A
+    /// state that still reads is never replaced by this.
+    pub fn rebuild(&self, network_id: &str, network: Network, from_height: Option<u64>, node: &dyn Node) -> Result<Value> {
+        let dir = self.dir(network_id)?;
+        let phrase = fs::read_to_string(dir.join("phrase")).context("no wallet to rebuild: import its seed instead")?;
+        if self.read_state(&dir).is_ok() {
+            bail!("the wallet's state reads; there is nothing to rebuild");
+        }
+        let mut wallet = LightWallet::from_phrase(phrase.trim(), network)?;
+        let start = scan_start(&mut wallet, network, from_height.unwrap_or(0), node)?;
+        wallet.set_rescan_counters(true);
+        self.save_state(network_id, &wallet)?;
+        Ok(json!({ "rebuilt": true, "scan_from": start, "address": wallet.receiving_address()? }))
     }
 
     fn create_files(&self, network_id: &str, phrase: &str, wallet: &LightWallet) -> Result<()> {
@@ -147,7 +228,15 @@ impl Wallets {
     }
 
     pub fn status(&self, network_id: &str, network: Network) -> Result<Value> {
-        Ok(match self.load(network_id, network)? {
+        let loaded = match self.load(network_id, network) {
+            // A seed whose state does not read is not "no wallet": the app
+            // offers the rebuild, never a new wallet beside the seed.
+            Err(e) if e.downcast_ref::<StateUnreadable>().is_some() => {
+                return Ok(json!({ "wallet": false, "seed": true, "rebuild": true, "message": format!("{e:#}") }));
+            }
+            other => other?,
+        };
+        Ok(match loaded {
             None => json!({ "wallet": false }),
             Some(w) => json!({
                 "wallet": true,
@@ -172,13 +261,7 @@ impl Wallets {
     pub fn import(&self, network_id: &str, network: Network, phrase: &str, from_height: u64, node: &dyn Node) -> Result<Value> {
         let phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut wallet = LightWallet::from_phrase(&phrase, network)?;
-        if from_height <= 1 {
-            anchor_at_genesis(&mut wallet, network)?;
-        } else {
-            let before = blocks(node, from_height - 1, from_height - 1)?;
-            let block = before.first().context("the node has no block before that height")?;
-            wallet.start_at(block)?;
-        }
+        scan_start(&mut wallet, network, from_height, node)?;
         self.create_files(network_id, &phrase, &wallet)?;
         Ok(json!({ "address": wallet.receiving_address()? }))
     }
@@ -213,9 +296,13 @@ impl Wallets {
             proofs_dropped = report.proofs_dropped.or(proofs_dropped);
             from = to + 1;
         }
-        self.save_state(network_id, &wallet)?;
         let height = wallet.state().sync.map(|s| s.height);
         let done = height.is_some_and(|h| h >= tip);
+        if done {
+            // A rebuild's scan reached the tip: its counters stand from here on.
+            wallet.set_rescan_counters(false);
+        }
+        self.save_state(network_id, &wallet)?;
         // At the tip, check its proof ourselves (main net: the only network
         // with an activation checkpoint compiled in), unless already done.
         let verifiable = network == Network::Main;
@@ -442,6 +529,25 @@ fn submit_witness(
     Ok(())
 }
 
+/// Starts `wallet` after block `from_height - 1`, or with a height of 0 or 1
+/// at the network's genesis block (checked against the node's block 1), and
+/// returns the first height it will scan.
+fn scan_start(wallet: &mut LightWallet, network: Network, from_height: u64, node: &dyn Node) -> Result<u64> {
+    if from_height >= 2 {
+        let before = blocks(node, from_height - 1, from_height - 1)?;
+        let block = before.first().context("the node has no block before that height")?;
+        wallet.start_at(block)?;
+        return Ok(from_height);
+    }
+    let genesis = light_core::neptune_consensus::block::Block::genesis(network);
+    if let Some(first) = blocks(node, 1, 1)?.first() {
+        let kernel: light_core::neptune_consensus::block::block_kernel::BlockKernel = first.kernel.clone().into();
+        anyhow::ensure!(kernel.header.prev_block_digest == genesis.hash(), "the node's block 1 does not follow this network's genesis block");
+    }
+    anchor_at_genesis(wallet, network)?;
+    Ok(1)
+}
+
 /// A wallet with no sync point starts at the network's genesis block, taken
 /// from the pinned constants: nodes serve no block range that starts at
 /// genesis, so a scan "from the beginning" asks from block 1. Also repairs a
@@ -574,6 +680,41 @@ mod tests {
         assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
         let mode = fs::metadata(root.join("neptune-regtest").join("journal.json")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_state_cut_short_falls_back_to_its_copy_then_to_the_seed() {
+        let root = temp_root();
+        let wallets = Wallets::new(Some(root.clone()));
+        let node = FixtureNode::new();
+        let created = wallets.create("neptune-main", Network::Main, &node).unwrap();
+        let dir = root.join("neptune-main");
+        assert_eq!(fs::read(dir.join(STATE)).unwrap(), fs::read(dir.join(STATE_COPY)).unwrap(), "a second copy is kept");
+        // The state cut short: its copy is read.
+        fs::write(dir.join(STATE), b"{\"netw").unwrap();
+        assert_eq!(wallets.status("neptune-main", Network::Main).unwrap()["address"], created["address"]);
+        // Both cut short: the seed still answers, the app is offered the rebuild, never a new wallet.
+        fs::write(dir.join(STATE_COPY), b"").unwrap();
+        let status = wallets.status("neptune-main", Network::Main).unwrap();
+        assert_eq!((status["wallet"].as_bool(), status["rebuild"].as_bool()), (Some(false), Some(true)), "{status}");
+        assert!(wallets.create("neptune-main", Network::Main, &node).is_err());
+        assert!(wallets.import("neptune-main", Network::Main, created["phrase"].as_str().unwrap(), 0, &node).is_err());
+        // Claims and refunds are built from the seed, and nothing is saved by that.
+        let before = (fs::read(dir.join(STATE)).unwrap(), fs::read(dir.join(STATE_COPY)).unwrap());
+        let (wallet, saveable) = wallets.spend_wallet("neptune-main", Network::Main).unwrap();
+        assert!(!saveable);
+        assert_eq!(wallet.receiving_address().unwrap(), created["address"].as_str().unwrap());
+        assert_eq!(before, (fs::read(dir.join(STATE)).unwrap(), fs::read(dir.join(STATE_COPY)).unwrap()));
+        // The rebuild from the seed: a state that reads again, scanning from block 1.
+        let rebuilt = wallets.rebuild("neptune-main", Network::Main, None, &node).unwrap();
+        assert_eq!(rebuilt["scan_from"], 1);
+        let status = wallets.status("neptune-main", Network::Main).unwrap();
+        assert_eq!(status["address"], created["address"]);
+        assert_eq!(status["synced_height"], 0, "anchored at genesis");
+        assert!(wallets.rebuild("neptune-main", Network::Main, None, &node).is_err(), "a state that reads is never replaced");
+        // A network mismatch is no reason to fall back to the seed.
+        assert!(wallets.spend_wallet("neptune-main", Network::Testnet(0)).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn now_nanos() -> u128 {

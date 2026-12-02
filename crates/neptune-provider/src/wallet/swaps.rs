@@ -269,7 +269,8 @@ impl Wallets {
         proving: Proving,
     ) -> Result<Value> {
         let preimage: [u8; 32] = hex_bytes(preimage)?.try_into().map_err(|_| anyhow::anyhow!("the secret is 32 bytes"))?;
-        let wallet = self.load(network_id, network)?.context("no wallet")?;
+        // From the seed alone when the state does not read (never saved then).
+        let (wallet, _saveable) = self.spend_wallet(network_id, network)?;
         note.check()?;
         let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
         let at = find(&note, from_height, tip, node)?.context("the lock is not on chain (yet)")?;
@@ -280,7 +281,7 @@ impl Wallets {
     /// Takes a lock this wallet gave back, from its refund time on.
     #[allow(clippy::too_many_arguments)]
     pub fn htlc_refund(&self, network_id: &str, network: Network, swap_id: &str, fee: &str, now_ms: u64, node: &dyn Node, proving: Proving) -> Result<Value> {
-        let wallet = self.load(network_id, network)?.context("no wallet")?;
+        let (wallet, _saveable) = self.spend_wallet(network_id, network)?;
         let at = self.locate_own(network_id, swap_id, node)?.context("the lock is not on chain (yet)")?;
         let book = self.book(network_id)?;
         let lock = book.locks.iter().find(|l| l.id == swap_id).context("no such swap")?;

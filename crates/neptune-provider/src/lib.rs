@@ -55,6 +55,13 @@ enum Request {
     WalletReceive {
         network: String,
     },
+    /// Rebuilds the state of a wallet whose state does not read, from its
+    /// seed: from `from_height`, or from block 1 when none is given.
+    WalletRebuild {
+        network: String,
+        #[serde(default)]
+        from_height: Option<u64>,
+    },
     WalletSync {
         network: String,
     },
@@ -314,6 +321,9 @@ impl Provider {
                 w.wallets.import(&n.id, n.chain, &phrase, from_height, &HttpNode(n.rpc.clone()))
             }),
             Request::WalletReceive { network } => self.wallet(&network, |w, n| w.wallets.receive(&n.id, n.chain)),
+            Request::WalletRebuild { network, from_height } => {
+                self.wallet(&network, |w, n| w.wallets.rebuild(&n.id, n.chain, from_height, &HttpNode(n.rpc.clone())))
+            }
             Request::WalletSync { network } => {
                 self.wallet(&network, |w, n| w.wallets.sync(&n.id, n.chain, &HttpNode(n.rpc.clone())))
             }

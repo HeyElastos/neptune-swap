@@ -115,6 +115,10 @@ pub struct WalletState {
     /// membership proofs can follow it. None until the wallet knows it.
     #[serde(default)]
     pub mutator_set: Option<MutatorSetAccumulator>,
+    /// Set while a rebuild that lost the counters scans to the tip: the
+    /// addresses handed out then move past every key a coin came to.
+    #[serde(default)]
+    pub rescan_counters: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,8 +199,59 @@ impl LightWallet {
         let words: Vec<&str> = phrase.split_whitespace().collect();
         ensure!(words.len() == 18, "a Neptune seed phrase has 18 words, got {}", words.len());
         let entropy = WalletEntropy::from_phrase(words)?;
-        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()) };
+        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false };
         Self::with_state(entropy, state)
+    }
+
+    /// Moves the change index past every Symmetric key a coin came to, and
+    /// each address kind's handed-out index past the keys its coins came to,
+    /// so no key whose identifier is already on chain is handed out again
+    /// (after a state copy a step behind was loaded).
+    pub fn move_counters_past_coins(&mut self) {
+        let seen: Vec<(u8, u64)> = self.state.coins.iter().map(|c| (c.key_type, c.key_index)).collect();
+        for (key_type, index) in seen {
+            self.counter_seen(key_type, index, true);
+        }
+    }
+
+    /// Keeps from `old` what does not come from the chain: the change index,
+    /// the addresses handed out and the payments pending.
+    pub fn keep_counters(&mut self, old: &WalletState) {
+        self.state.next_change = self.state.next_change.max(old.next_change);
+        for slot in 0..2 {
+            self.state.issued[slot] = self.state.issued[slot].max(old.issued[slot]);
+        }
+        self.state.pending = old.pending.clone();
+        let mut wanted = self.state.derived;
+        for (slot, want) in wanted.iter_mut().enumerate() {
+            *want = (*want).max(old.derived[slot]);
+        }
+        self.derive_up_to(wanted);
+    }
+
+    /// See [`WalletState::rescan_counters`].
+    pub fn set_rescan_counters(&mut self, on: bool) {
+        self.state.rescan_counters = on;
+    }
+
+    /// A coin came to key `index` of `key_type`: the change index always moves
+    /// past a Symmetric key seen; an address kind's handed-out index moves
+    /// past it when `addresses`.
+    fn counter_seen(&mut self, key_type: u8, index: u64, addresses: bool) {
+        let mut wanted = self.state.derived;
+        if key_type == KeyType::Symmetric as u8 {
+            if self.state.next_change <= index {
+                self.state.next_change = index + 1;
+                wanted[1] = wanted[1].max(self.state.next_change + KEY_GAP);
+            }
+        } else if addresses {
+            let (issued_slot, derived_slot) = if key_type == KeyType::EcHybrid as u8 { (1, 2) } else { (0, 0) };
+            if self.state.issued[issued_slot] <= index {
+                self.state.issued[issued_slot] = index + 1;
+                wanted[derived_slot] = wanted[derived_slot].max(index + 2 + KEY_GAP);
+            }
+        }
+        self.derive_up_to(wanted);
     }
 
     /// Resume from a saved state; the phrase must be the one it was made with.
@@ -386,6 +441,7 @@ impl LightWallet {
         report.spent += self.mark_spends(tx.inputs.iter().map(|rr| &rr.absolute_indices), height, time_ms);
 
         let aocl_prior = kernel.body.num_aocl_leafs_prior();
+        let mut adopted: Vec<(u8, u64)> = vec![];
         let mut extended = true;
         while extended {
             extended = false;
@@ -425,6 +481,7 @@ impl LightWallet {
                         membership_proof: None,
                     });
                     self.by_index_set.insert(index_set_hash, self.state.coins.len() - 1);
+                    adopted.push((SCANNED_KEY_TYPES[k.key_type_slot] as u8, k.index));
                     report.received += 1;
                     let slot = k.key_type_slot;
                     grow[slot] = grow[slot].max(k.index + 1 + KEY_GAP);
@@ -436,6 +493,12 @@ impl LightWallet {
                 self.derive_up_to(grow);
                 extended = true;
             }
+        }
+        // Counters past the keys this block paid: a change key seen on chain
+        // is never used again; addresses move only during a rebuild's scan.
+        let addresses = self.state.rescan_counters;
+        for (key_type, index) in adopted {
+            self.counter_seen(key_type, index, addresses);
         }
         report.spent += self.mark_spends(tx.inputs.iter().map(|rr| &rr.absolute_indices), height, time_ms);
 

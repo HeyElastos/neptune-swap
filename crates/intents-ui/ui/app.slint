@@ -584,6 +584,7 @@ component WalletCard inherits VerticalLayout {
     callback start-import();
     callback cancel-import();
     callback import();
+    callback rebuild();
     callback phrase-done();
     callback sync();
     callback copy-address();
@@ -662,6 +663,24 @@ component WalletCard inherits VerticalLayout {
         spacing: Sp.s;
         Button { text: "Cancel"; primary: false; enabled: !root.busy; clicked => { root.cancel-import(); } }
         Button { text: root.busy ? "Importing…" : "Import"; enabled: !root.busy; clicked => { root.import(); } }
+    }
+
+    // The saved state is damaged: rebuild it from the seed, never a new wallet beside it.
+    if root.state == "rebuild": Text { text: "Rebuild your wallet"; color: Skin.ink; font-size: Ty.title; font-weight: Ty.strong; }
+    if root.state == "rebuild": Text {
+        text: "This Home's saved wallet state is damaged. The seed is safe, and swap claims and refunds still work. Rebuilding rescans the chain for your coins.";
+        color: Skin.muted;
+        font-size: Ty.small;
+        wrap: word-wrap;
+    }
+    if root.state == "rebuild": Field {
+        label: "Scan from block";
+        placeholder: "Empty or 0 scans the whole chain";
+        text <=> root.import-height;
+    }
+    if root.state == "rebuild": HorizontalLayout {
+        alignment: end;
+        Button { text: root.busy ? "Rebuilding…" : "Rebuild from seed"; enabled: !root.busy; clicked => { root.rebuild(); } }
     }
 
     // The wallet.
@@ -1063,6 +1082,7 @@ export component AppWindow inherits Window {
     callback wallet-start-import();
     callback wallet-cancel-import();
     callback wallet-import();
+    callback wallet-rebuild();
     callback wallet-phrase-done();
     callback wallet-sync();
     callback wallet-copy-address();
@@ -1405,6 +1425,7 @@ export component AppWindow inherits Window {
                             start-import => { root.wallet-start-import(); }
                             cancel-import => { root.wallet-cancel-import(); }
                             import => { root.wallet-import(); }
+                            rebuild => { root.wallet-rebuild(); }
                             phrase-done => { root.wallet-phrase-done(); }
                             sync => { root.wallet-sync(); }
                             copy-address => { root.wallet-copy-address(); }

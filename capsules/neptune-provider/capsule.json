@@ -50,6 +50,7 @@
         "operations": [
           "wallet_create",
           "wallet_import",
+          "wallet_rebuild",
           "wallet_receive",
           "wallet_new_address",
           "wallet_sync",
