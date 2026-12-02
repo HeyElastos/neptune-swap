@@ -58,7 +58,13 @@ pub struct Wallets {
     /// When offers were signed (Unix seconds): a page cannot spend the
     /// solver's name on a flood of offers.
     offers_signed: std::sync::Mutex<Vec<u64>>,
+    /// The exclusive lock on the data folder, taken at the first operation
+    /// that touches the folder and held for the life of the process.
+    folder_lock: std::sync::Mutex<Option<fs::File>>,
 }
+
+/// The file whose exclusive lock says which process owns the data folder.
+const FOLDER_LOCK: &str = "provider.lock";
 
 /// Offer signatures per hour: five offers republished every ten minutes
 /// need 30; withdrawals and new terms fit in the rest.
@@ -66,12 +72,46 @@ const OFFER_SIGNS_PER_HOUR: usize = 60;
 
 impl Wallets {
     pub fn new(root: Option<PathBuf>) -> Self {
-        Self { root, jobs: Default::default(), offers_signed: Default::default() }
+        Self { root, jobs: Default::default(), offers_signed: Default::default(), folder_lock: Default::default() }
     }
 
+    /// The network's folder, once this process owns the data folder: every
+    /// read and write of it comes through here, so two providers on one
+    /// folder can never write back each other's stale copies.
     fn dir(&self, network_id: &str) -> Result<PathBuf> {
         let root = self.root.as_ref().context("wallets are not configured (NEPTUNE_PROVIDER_DATA)")?;
+        self.own_folder(root)?;
         Ok(root.join(network_id))
+    }
+
+    /// Takes the folder's exclusive lock at the first call (a provider that is
+    /// asked nothing holds nothing) and keeps it; the system releases it when
+    /// the process ends, killed or not. While another process holds it, every
+    /// operation fails with an error and reads or writes nothing. On taking it,
+    /// temporary files a killed writer left behind are removed.
+    fn own_folder(&self, root: &Path) -> Result<()> {
+        let mut held = self.folder_lock.lock().map_err(|_| anyhow::anyhow!("the folder lock is poisoned"))?;
+        if held.is_some() {
+            return Ok(());
+        }
+        fs::create_dir_all(root)?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(root.join(FOLDER_LOCK))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another provider process is using this data folder; this one reads and writes nothing in it until that process ends")
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(anyhow::Error::from(e).context("the data folder's lock")),
+        }
+        for network in fs::read_dir(root)?.flatten().filter(|e| e.path().is_dir()) {
+            for entry in fs::read_dir(network.path())?.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        *held = Some(file);
+        Ok(())
     }
 
     fn load(&self, network_id: &str, network: Network) -> Result<Option<LightWallet>> {
@@ -88,11 +128,7 @@ impl Wallets {
     }
 
     fn save_state(&self, network_id: &str, wallet: &LightWallet) -> Result<()> {
-        let dir = self.dir(network_id)?;
-        let tmp = dir.join("state.json.tmp");
-        fs::write(&tmp, serde_json::to_vec(wallet.state())?)?;
-        fs::rename(tmp, dir.join("state.json"))?;
-        Ok(())
+        write_flushed(&self.dir(network_id)?, "state.json", &serde_json::to_vec(wallet.state())?)
     }
 
     fn create_files(&self, network_id: &str, phrase: &str, wallet: &LightWallet) -> Result<()> {
@@ -436,9 +472,24 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Writes `name` in `dir` whole or not at all: the bytes go to a temporary
+/// file of this write's own (owner-only), onto the disk, and only then take
+/// the name.
+pub(crate) fn write_flushed(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}-{n}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    Ok(())
+}
+
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     file.write_all(bytes)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -502,6 +553,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neptune-provider-test-{}-{n}-{}", std::process::id(), now_nanos()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn one_process_owns_the_data_folder() {
+        let root = temp_root();
+        fs::create_dir_all(root.join("neptune-regtest")).unwrap();
+        fs::write(root.join("neptune-regtest").join("swaps.json.999-0.tmp"), b"left by a killed writer").unwrap();
+        let first = Wallets::new(Some(root.clone()));
+        first.swap_list("neptune-regtest").unwrap();
+        assert!(!root.join("neptune-regtest").join("swaps.json.999-0.tmp").exists(), "leftovers removed under the lock");
+        let second = Wallets::new(Some(root.clone()));
+        let refused = second.swap_list("neptune-regtest").unwrap_err().to_string();
+        assert!(refused.contains("another provider process"), "{refused}");
+        assert!(second.swap_save("neptune-regtest", "00112233445566778899aabbccddeeff", json!({})).is_err(), "writes nothing");
+        assert!(!root.join("neptune-regtest").join("journal.json").exists());
+        drop(first);
+        second.swap_save("neptune-regtest", "00112233445566778899aabbccddeeff", json!({})).unwrap();
+        let names: Vec<String> = fs::read_dir(root.join("neptune-regtest")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        let mode = fs::metadata(root.join("neptune-regtest").join("journal.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     fn now_nanos() -> u128 {

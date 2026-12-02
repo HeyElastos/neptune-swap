@@ -5,8 +5,6 @@
 //! holds the secrets of open locks. **Plain text: development only.**
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{bail, ensure, Context, Result};
 use light_core::neptune_primitives::network::Network;
@@ -81,14 +79,7 @@ impl Wallets {
     }
 
     fn save_book(&self, network_id: &str, book: &Book) -> Result<()> {
-        let dir = self.dir(network_id)?;
-        let tmp = dir.join("swaps.json.tmp");
-        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        file.write_all(&serde_json::to_vec(book)?)?;
-        file.sync_all()?;
-        fs::rename(tmp, dir.join("swaps.json"))?;
-        Ok(())
+        super::write_flushed(&self.dir(network_id)?, "swaps.json", &serde_json::to_vec(book)?)
     }
 
     fn take_index(&self, network_id: &str, book: &mut Book) -> Result<u64> {
@@ -239,16 +230,26 @@ impl Wallets {
     }
 
     fn locate_own(&self, network_id: &str, swap_id: &str, node: &dyn Node) -> Result<Option<Located>> {
-        let mut book = self.book(network_id)?;
-        let lock = book.locks.iter_mut().find(|l| l.id == swap_id).context("no such swap")?;
-        if lock.located.is_none() {
-            let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-            lock.located = find(&lock.note, lock.sent_at_height, tip, node)?;
+        let (note, from) = {
+            let book = self.book(network_id)?;
+            let lock = book.locks.iter().find(|l| l.id == swap_id).context("no such swap")?;
             if lock.located.is_some() {
+                return Ok(lock.located);
+            }
+            (lock.note.clone(), lock.sent_at_height)
+        };
+        // The search first; then the swap file is read, changed and written in
+        // one step, so no copy read before a node call is ever written back.
+        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
+        let located = find(&note, from, tip, node)?;
+        if let Some(at) = located {
+            let mut book = self.book(network_id)?;
+            if let Some(lock) = book.locks.iter_mut().find(|l| l.id == swap_id) {
+                lock.located = Some(at);
                 self.save_book(network_id, &book)?;
             }
         }
-        Ok(book.locks.iter().find(|l| l.id == swap_id).and_then(|l| l.located))
+        Ok(located)
     }
 
     /// Claims a counterparty's lock with the revealed secret and this

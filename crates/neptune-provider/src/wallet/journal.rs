@@ -5,8 +5,6 @@
 //! against the chains again.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{ensure, Result};
 use serde_json::{json, Map, Value};
@@ -40,12 +38,7 @@ impl Wallets {
         journal.insert(id.to_string(), record);
         let dir = self.dir(network_id)?;
         fs::create_dir_all(&dir)?;
-        let tmp = dir.join("journal.json.tmp");
-        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        file.write_all(&serde_json::to_vec(&journal)?)?;
-        file.sync_all()?;
-        fs::rename(tmp, dir.join("journal.json"))?;
+        super::write_flushed(&dir, "journal.json", &serde_json::to_vec(&journal)?)?;
         Ok(json!({ "saved": id }))
     }
 
