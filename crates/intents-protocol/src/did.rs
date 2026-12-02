@@ -24,7 +24,12 @@ impl DidKey {
         let bytes = bs58::decode(encoded).into_vec().map_err(|_| Error::Did("bad base58"))?;
         let key = bytes.strip_prefix(&ED25519_PUB).ok_or(Error::Did("not an Ed25519 key"))?;
         let key: [u8; 32] = key.try_into().map_err(|_| Error::Did("wrong key length"))?;
-        VerifyingKey::from_bytes(&key).map(Self).map_err(|_| Error::Did("not a curve point"))
+        let key = VerifyingKey::from_bytes(&key).map_err(|_| Error::Did("not a curve point"))?;
+        // A small-order key would make every message sealed to it readable by anyone.
+        if key.is_weak() {
+            return Err(Error::Did("a small-order key"));
+        }
+        Ok(Self(key))
     }
 
     pub fn verifying_key(&self) -> &VerifyingKey {
@@ -50,5 +55,19 @@ impl fmt::Display for DidKey {
         let mut bytes = ED25519_PUB.to_vec();
         bytes.extend_from_slice(self.0.as_bytes());
         write!(f, "{PREFIX}{}", bs58::encode(bytes).into_string())
+    }
+}
+
+#[cfg(test)]
+mod small_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_order_key_is_refused() {
+        // The identity point: valid encoding, order 1. Anything sealed to it is readable by all.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let did = format!("{PREFIX}{}", bs58::encode([ED25519_PUB.as_slice(), &identity].concat()).into_string());
+        assert!(matches!(DidKey::parse(&did), Err(Error::Did("a small-order key"))));
     }
 }

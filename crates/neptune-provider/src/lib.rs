@@ -232,7 +232,12 @@ impl Node for HttpNode {
     }
 
     fn call(&self, body: String) -> anyhow::Result<String> {
-        let reply = ureq::post(&self.0)
+        // No redirects: a redirect would lead past the rule that admits a
+        // loopback node only.
+        let reply = ureq::builder()
+            .redirects(0)
+            .build()
+            .post(&self.0)
             .timeout(BLOCKS_TIMEOUT)
             .set("content-type", "application/json")
             .send_string(&body)

@@ -92,13 +92,32 @@ mod web {
         })
     }
 
+    /// The origin of the Home page that frames this one: the browser's own
+    /// record of it, else the referrer's origin. The token goes to that origin
+    /// only, never to whatever frames the page.
+    fn home_origin() -> Option<String> {
+        let location = Reflect::get(&window(), &"location".into()).ok()?;
+        let from_ancestors = Reflect::get(&location, &"ancestorOrigins".into())
+            .ok()
+            .and_then(|list| Reflect::get(&list, &0.into()).ok())
+            .and_then(|v| v.as_string());
+        let from_referrer = || {
+            let document: wasm_bindgen::JsValue = window().document()?.into();
+            let referrer = Reflect::get(&document, &"referrer".into()).ok()?.as_string()?;
+            let (scheme, rest) = referrer.split_once("://")?;
+            Some(format!("{scheme}://{}", rest.split('/').next()?))
+        };
+        from_ancestors.or_else(from_referrer).filter(|o| !o.is_empty() && o != "null")
+    }
+
     fn post_to_home(kind: &str, token: &str, nonce: &str) {
         let Ok(Some(parent)) = window().parent() else { return };
+        let Some(home) = home_origin() else { return };
         let message = Object::new();
         let _ = Reflect::set(&message, &"type".into(), &kind.into());
         let _ = Reflect::set(&message, &"homeToken".into(), &token.into());
         let _ = Reflect::set(&message, &"documentNonce".into(), &nonce.into());
-        let _ = parent.post_message(&message, "*");
+        let _ = parent.post_message(&message, &home);
     }
 
     /// Tells Home the app is ready, and that it is going when the page hides.
@@ -381,7 +400,8 @@ mod web {
                 let _ = Reflect::set(&message, &key.into(), &value.into());
             }
             STATE.with(|s| s.borrow_mut().pending.insert(id, done));
-            let _ = parent.post_message(&message, "*");
+            // Only to the Home origin that offered the bridge.
+            let _ = parent.post_message(&message, &origin);
         }
     }
 

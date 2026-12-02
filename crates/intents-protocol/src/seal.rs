@@ -51,6 +51,9 @@ pub fn seal(to: &DidKey, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
     let ephemeral = EphemeralSecret::random_from_rng(rand_core::OsRng);
     let epk = PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&recipient);
+    if !shared.was_contributory() {
+        return Err(Error::Malformed("a small-order recipient key".into()));
+    }
     let did = to.to_string();
     let cipher = key_for(shared.as_bytes(), epk.as_bytes(), recipient.as_bytes());
     let ct = cipher
@@ -81,6 +84,9 @@ pub fn open(me: &SigningKey, sealed: &[u8]) -> Result<Vec<u8>, Error> {
     let secret = StaticSecret::from(me.to_scalar_bytes());
     let recipient = PublicKey::from(&secret);
     let shared = secret.diffie_hellman(&PublicKey::from(epk));
+    if !shared.was_contributory() {
+        return Err(Error::Malformed("a small-order ephemeral key".into()));
+    }
     let cipher = key_for(shared.as_bytes(), &epk, recipient.as_bytes());
     cipher
         .decrypt(&[0u8; 12].into(), Payload { msg: &ct, aad: s.to.as_bytes() })
