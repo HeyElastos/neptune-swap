@@ -270,30 +270,31 @@ impl Wallets {
     ) -> Result<Value> {
         let preimage: [u8; 32] = hex_bytes(preimage)?.try_into().map_err(|_| anyhow::anyhow!("the secret is 32 bytes"))?;
         // From the seed alone when the state does not read (never saved then).
-        let (wallet, _saveable) = self.spend_wallet(network_id, network)?;
+        let (mut wallet, saveable) = self.spend_wallet(network_id, network)?;
         note.check()?;
         let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
         let at = find(&note, from_height, tip, node)?.context("the lock is not on chain (yet)")?;
         let reply = json!({ "claimed": note.amount, "fee": fee.trim(), "lock_height": at.height });
-        self.spend(network_id, &wallet, &note, at, HtlcSpend::Claim { preimage, claim_index }, fee, now_ms, node, proving, reply)
+        self.spend(network_id, &mut wallet, saveable, &note, at, HtlcSpend::Claim { preimage, claim_index }, fee, now_ms, node, proving, reply)
     }
 
     /// Takes a lock this wallet gave back, from its refund time on.
     #[allow(clippy::too_many_arguments)]
     pub fn htlc_refund(&self, network_id: &str, network: Network, swap_id: &str, fee: &str, now_ms: u64, node: &dyn Node, proving: Proving) -> Result<Value> {
-        let (wallet, _saveable) = self.spend_wallet(network_id, network)?;
+        let (mut wallet, saveable) = self.spend_wallet(network_id, network)?;
         let at = self.locate_own(network_id, swap_id, node)?.context("the lock is not on chain (yet)")?;
         let book = self.book(network_id)?;
         let lock = book.locks.iter().find(|l| l.id == swap_id).context("no such swap")?;
         let reply = json!({ "refunded": lock.note.amount, "fee": fee.trim(), "lock_height": at.height });
-        self.spend(network_id, &wallet, &lock.note, at, HtlcSpend::Refund { refund_index: lock.refund_index }, fee, now_ms, node, proving, reply)
+        self.spend(network_id, &mut wallet, saveable, &lock.note, at, HtlcSpend::Refund { refund_index: lock.refund_index }, fee, now_ms, node, proving, reply)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn spend(
         &self,
         network_id: &str,
-        wallet: &LightWallet,
+        wallet: &mut LightWallet,
+        saveable: bool,
         note: &HtlcNote,
         at: Located,
         spend: HtlcSpend,
@@ -307,6 +308,12 @@ impl Wallets {
             &node.call(rpc::restore_membership_proof_request(vec![LightWallet::htlc_index_set(note, at)]))?,
         )?;
         let witness = wallet.build_htlc_spend(note, at, spend, fee, snapshot, now_ms)?;
+        // The key this spend pays is kept before anything is sent, so a spend
+        // built again pays the same one and no other spend ever does. A wallet
+        // built from the seed alone (its state did not read) is never saved.
+        if saveable {
+            self.save_state(network_id, wallet)?;
+        }
         // Kept before anything is sent: by it `htlc_spent` knows the spend as this wallet's.
         let mut book = self.book(network_id)?;
         book.spends.extend(&witness.kernel.outputs);

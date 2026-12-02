@@ -96,7 +96,7 @@ fn locate_finds_the_lock_in_its_block() {
 
 #[test]
 fn a_refund_before_its_time_is_refused_before_anything_else() {
-    let (giver, receiver) = (wallet(PHRASE), other());
+    let (mut giver, mut receiver) = (wallet(PHRASE), other());
     let note = note(&giver, &receiver);
     let snapshot = RpcMsMembershipSnapshot {
         synced_height: 0u64.into(),
@@ -131,4 +131,27 @@ fn a_spend_is_ours_when_its_block_holds_our_output() {
     assert_eq!(spent_in(&note, at, &blocks, &[rand::random(), ours]), Some((1, true)));
     assert_eq!(spent_in(&note, at, &blocks, &[rand::random()]), Some((1, false)), "spent by the other party");
     assert_eq!(spent_in(&note, Located { aocl_index: 1, ..at }, &blocks, &[ours]), None, "another coin");
+}
+
+#[test]
+fn each_claim_or_refund_pays_a_key_of_its_own() {
+    let (giver, mut receiver) = (wallet(PHRASE), other());
+    let (first, second) = (note(&giver, &receiver), note(&giver, &receiver));
+    // A spend refused by its checks takes no key.
+    let snapshot = RpcMsMembershipSnapshot {
+        synced_height: 0u64.into(),
+        synced_hash: Digest::default(),
+        synced_mutator_set: RpcMutatorSetAccumulator::from(&MutatorSetAccumulator::default()),
+        membership_proofs: vec![],
+    };
+    let at = Located { height: 1, aocl_index: 0 };
+    assert!(receiver.build_htlc_spend(&first, at, HtlcSpend::Claim { preimage: [0; 32], claim_index: 0 }, "0.05", snapshot, T).is_err());
+    assert_eq!(receiver.state().next_change, 0);
+    // Two locks, two keys; the same lock built again, the same key.
+    let key = |n: &HtlcNote| n.addition_record().canonical_commitment.to_hex();
+    let a = receiver.spend_key_index(key(&first));
+    let b = receiver.spend_key_index(key(&second));
+    assert_ne!(a, b);
+    assert_eq!(receiver.spend_key_index(key(&first)), a, "a rebuilt spend pays its first key");
+    assert_eq!(receiver.state().next_change, 2, "ordinary change never takes them again");
 }

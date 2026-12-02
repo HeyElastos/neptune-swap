@@ -200,10 +200,13 @@ impl LightWallet {
         let symmetric = KeyType::Symmetric as u8;
         let coins = &self.state.coins;
         let spent_at = |h: u64| coins.iter().any(|c| c.spent_height == Some(h));
+        // A swap's claim or refund pays a Symmetric key too, and is a receipt.
+        let swap_keys: std::collections::HashSet<u64> = self.state.spend_keys.values().copied().collect();
+        let is_change = |c: &crate::Coin| c.key_type == symmetric && !swap_keys.contains(&c.key_index);
         let mut items: Vec<HistoryItem> = coins
             .iter()
             // Change comes back on a Symmetric key in the block that spends.
-            .filter(|c| !(c.key_type == symmetric && spent_at(c.received_height)))
+            .filter(|c| !(is_change(c) && spent_at(c.received_height)))
             .map(|c| HistoryItem {
                 direction: "in",
                 amount: npt(c.utxo.get_native_currency_amount()),
@@ -222,7 +225,7 @@ impl LightWallet {
                 coins.iter().filter(|c| c.spent_height == Some(h)).map(|c| c.utxo.get_native_currency_amount()).sum();
             let change: NativeCurrencyAmount = coins
                 .iter()
-                .filter(|c| c.key_type == symmetric && c.received_height == h)
+                .filter(|c| is_change(c) && c.received_height == h)
                 .map(|c| c.utxo.get_native_currency_amount())
                 .sum();
             let time_ms = coins.iter().filter(|c| c.spent_height == Some(h)).find_map(|c| c.spent_ms);

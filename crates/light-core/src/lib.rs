@@ -128,6 +128,11 @@ pub struct WalletState {
     /// tip, an import's block before its height): where a rescan starts.
     #[serde(default)]
     pub first_height: Option<u64>,
+    /// The Symmetric key each swap lock's claim or refund pays, by the lock's
+    /// addition record: taken once per lock, reused when its spend is built
+    /// again, so every claim and refund pays a key of its own.
+    #[serde(default)]
+    pub spend_keys: std::collections::BTreeMap<String, u64>,
 }
 
 /// A whole copy of the chain-derived state at one sync point, to step back to
@@ -235,7 +240,7 @@ impl LightWallet {
         let words: Vec<&str> = phrase.split_whitespace().collect();
         ensure!(words.len() == 18, "a Neptune seed phrase has 18 words, got {}", words.len());
         let entropy = WalletEntropy::from_phrase(words)?;
-        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false, verified_work: None, first_height: None };
+        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false, verified_work: None, first_height: None, spend_keys: Default::default() };
         Self::with_state(entropy, state)
     }
 
@@ -347,7 +352,27 @@ impl LightWallet {
         w.keys.clear();
         w.derive_up_to(derived);
         w.reindex();
+        // Never hand out again a change key that a held coin came to.
+        let seen: Vec<(u8, u64)> = w.state.coins.iter().map(|c| (c.key_type, c.key_index)).collect();
+        for (key_type, index) in seen {
+            w.counter_seen(key_type, index, false);
+        }
         Ok(w)
+    }
+
+    /// The Symmetric key index the claim or refund of the lock with
+    /// `addition_record` pays: the one taken before, or the next change index.
+    pub(crate) fn spend_key_index(&mut self, addition_record: String) -> u64 {
+        if let Some(index) = self.state.spend_keys.get(&addition_record) {
+            return *index;
+        }
+        let index = self.state.next_change;
+        self.state.spend_keys.insert(addition_record, index);
+        self.state.next_change += 1;
+        let mut wanted = self.state.derived;
+        wanted[1] = wanted[1].max(self.state.next_change + KEY_GAP);
+        self.derive_up_to(wanted);
+        index
     }
 
     fn with_state(entropy: WalletEntropy, state: WalletState) -> Result<Self> {

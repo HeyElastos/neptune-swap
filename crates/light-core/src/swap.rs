@@ -26,7 +26,7 @@ use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::wallet::block::RpcWalletBlock;
 use neptune_rpc_api::model::wallet::mutator_set::RpcMsMembershipSnapshot;
 use neptune_consensus::block::block_kernel::BlockKernel;
-use neptune_wallet::address::ReceivingAddress;
+use neptune_wallet::address::SpendingKey;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
 use neptune_wallet::unlocked_utxo::UnlockedUtxo;
@@ -203,7 +203,7 @@ impl LightWallet {
     /// Returns the assembled primitive witness (prove it with
     /// `send::prove_witness`): a refund's witness commits to that kernel.
     pub fn build_htlc_spend(
-        &self,
+        &mut self,
         note: &HtlcNote,
         located: Located,
         spend: HtlcSpend,
@@ -227,13 +227,17 @@ impl LightWallet {
             .context("the node's membership proof does not cover the lock")?;
         ensure!(mutator_set.verify(Tip5::hash(&note.utxo), &membership), "the lock's membership proof does not verify");
 
-        let me: ReceivingAddress = self.entropy.nth_generation_spending_key(0).to_address().into();
+        // A Symmetric key of this lock's own, announced on chain as change is:
+        // no stable address links one wallet's claims and refunds. Taken only
+        // after every check above, and reused if this spend is built again.
+        let index = self.spend_key_index(note.addition_record().canonical_commitment.to_hex());
+        let key: SpendingKey = self.entropy.nth_symmetric_key(index).into();
+        let address = key.to_address();
         let height = BlockHeight::from(snapshot.synced_height);
-        let output = TxOutput::onchain_native_currency(
+        let output = TxOutput::onchain_native_currency_as_change(
             amount + -fee,
-            self.entropy.generate_sender_randomness(height, me.privacy_digest()),
-            me,
-            true,
+            self.entropy.generate_sender_randomness(height, address.privacy_digest()),
+            address,
         );
         let timestamp = Timestamp::millis(now_ms);
         let details_with = |witness| {
