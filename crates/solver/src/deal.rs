@@ -140,6 +140,10 @@ pub struct Deal {
     /// a transfer to itself (so it cannot land late, unbound, or hold later transactions up).
     #[serde(default)]
     lock_cancelled: bool,
+    /// The EVM endpoint is not checked yet (it did not answer at start-up): only steps that
+    /// touch Neptune alone run, and nothing is read or sent on the EVM chain.
+    #[serde(skip)]
+    pub evm_unchecked: bool,
     pub line: String,
 }
 
@@ -247,6 +251,7 @@ impl Deal {
             premium_back_sent: None,
             premium_done: false,
             lock_cancelled: false,
+            evm_unchecked: false,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -621,13 +626,24 @@ impl Deal {
         Ok(())
     }
 
+    /// Whether this pass touches Neptune alone: an NPT refund due (nothing of ours revealed),
+    /// or one submitted and settling.
+    fn neptune_only_now(&self) -> bool {
+        let refund_due = matches!(self.stage, Stage::AwaitEvm | Stage::ClaimEvm) && !self.claim_sent && now_secs() * 1000 >= self.neptune_refund_ms;
+        refund_due || (self.stage == Stage::Settling && matches!(self.submitted, Some((_, false))))
+    }
+
     /// One pass of whatever the deal waits for on chain.
     pub fn poll(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
         let now = now_secs();
+        if self.evm_unchecked && !self.neptune_only_now() {
+            self.line = "the EVM endpoint is not checked yet; waiting for it".into();
+            return Ok(None);
+        }
         // The premium never holds up a claim or refund: its errors only show. Taken back
         // whenever it is left unbound, whatever the deal does meanwhile.
         let premium_due = self.stage == Stage::AwaitEvm || (self.premium_sent.is_some() && self.stage != Stage::Quoted);
-        if premium_due && self.solver_gives_npt() && self.quote.body.premium.units() != 0 && !self.premium_done {
+        if premium_due && !self.evm_unchecked && self.solver_gives_npt() && self.quote.body.premium.units() != 0 && !self.premium_done {
             if let Err(e) = self.drive_premium(c) {
                 self.line = format!("premium: {e:#}");
             }
@@ -635,7 +651,7 @@ impl Deal {
         // The user's EVM lock is looked for on chain too, by the id its terms give: a lock
         // whose notice never comes is still claimed (never left to refund with our premium).
         // A read that fails changes nothing: it never holds up the NPT refund.
-        if self.stage == Stage::AwaitEvm && !self.claim_sent {
+        if self.stage == Stage::AwaitEvm && !self.claim_sent && !self.evm_unchecked {
             if let Some(id) = self.user_lock_id().ok().map(|(id, _)| id).filter(|id| lock_view(c.evm, id).is_ok_and(|v| v.sender != [0; 20])) {
                 self.evm_id = Some(id);
                 self.stage = Stage::ClaimEvm;
@@ -728,6 +744,15 @@ impl Deal {
         let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
         let logs = c.evm.logs(&HTLC_ADDRESS, &evm_htlc::keccak(b"Claimed(bytes32,bytes32)"), &id, self.evm_from_block.context("no EVM lock")?)?;
         if let Some(secret) = logs.iter().find_map(|l| evm_htlc::claimed_secret(&l.as_log(), &HTLC_ADDRESS, &id, &hash_lock)) {
+            // The lock read first: a claim of ours that landed with its answer lost (or anyone's
+            // spend) is never claimed again; the deal settles on what the chain shows.
+            let spent = c.neptune.call("htlc_spent", json!({ "note": self.note.clone().context("no note")?, "from_height": self.from_height }))?;
+            if spent["spent"] == true {
+                self.submitted = Some((now_secs(), true));
+                self.stage = Stage::Settling;
+                self.line = "the NPT lock is spent already; settling on what the chain shows".into();
+                return Ok(());
+            }
             c.neptune.call(
                 "htlc_claim",
                 json!({
@@ -1071,6 +1096,7 @@ mod tests {
             premium_back_sent: None,
             premium_done: false,
             lock_cancelled: false,
+            evm_unchecked: false,
             line: "EVM locked".into(),
         }
     }
@@ -1136,6 +1162,29 @@ mod tests {
         for p in [never, sent] {
             std::fs::remove_dir_all(p.data).unwrap();
         }
+    }
+
+    /// An EVM endpoint not checked yet (it did not answer at start-up) holds back no NPT
+    /// refund, and nothing that needs the EVM chain runs meanwhile.
+    #[test]
+    fn an_unchecked_evm_endpoint_holds_back_no_npt_refund() {
+        let evm = Node::local("http://127.0.0.1:1").unwrap();
+        let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let sent = fake_provider("unchecked", r#"{"found":true,"height":3,"aocl_index":0,"depth":3,"tip":5}"#, "{}");
+        let c = Chains { neptune: &sent, evm: &evm, wallet: &wallet };
+        let mut deal = a_deal();
+        std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
+        (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_unchecked) = (Stage::AwaitEvm, Some("aa".repeat(8)), 1_000, true);
+        deal.poll(&key, Net::Test, &c).unwrap();
+        assert_eq!(deal.stage, Stage::Settling, "the NPT refund went out");
+        let mut waiting = a_deal();
+        waiting.evm_unchecked = true;
+        waiting.poll(&key, Net::Test, &c).unwrap();
+        assert_eq!(waiting.stage, Stage::AwaitClaim, "a step that reads the EVM chain waits");
+        let ops = std::fs::read_to_string(sent.data.join("ops")).unwrap();
+        assert!(ops.contains("htlc_refund") && !ops.contains("htlc_claim"), "{ops}");
+        std::fs::remove_dir_all(sent.data).unwrap();
     }
 
     #[test]

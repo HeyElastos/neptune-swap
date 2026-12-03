@@ -108,10 +108,19 @@ fn main() -> Result<()> {
     let evm = Node::local(&config.evm.rpc)?;
     let wallet = Wallet::from_hex(&config.evm.key)?;
     // A loopback RPC is not proof of a test chain (a local full node, a fork of Base): the
-    // chain must also be young and carry a test chain's id.
-    let height = evm.block_number()?;
-    let chain_id = evm.chain_id()?;
-    ensure!(height < 1_000_000 && matches!(chain_id, 8453 | 31337), "test networks only: chain {chain_id} at height {height} looks public");
+    // chain must also be young and carry a test chain's id. Checked in the loop, after the open
+    // deals load: an endpoint that does not answer must not keep their NPT refunds from going
+    // out. Until it is checked, deals run only steps that touch Neptune alone.
+    let check_chain = || -> anyhow::Result<()> {
+        let (height, chain_id) = (evm.block_number()?, evm.chain_id()?);
+        if height < 1_000_000 && matches!(chain_id, 8453 | 31337) {
+            Ok(())
+        } else {
+            eprintln!("test networks only: chain {chain_id} at height {height} looks public");
+            std::process::exit(1);
+        }
+    };
+    let mut chain_checked = false;
     let chains = Chains { neptune: &neptune, evm: &evm, wallet: &wallet };
 
     // The carrier is reached inside the loop, after the open deals load: a carrier that is
@@ -156,8 +165,17 @@ fn main() -> Result<()> {
     }
     // What the journal holds for each deal: a deal that changed is kept again.
     let mut saved: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut first_pass = true;
     loop {
-        if carrier.is_none() && tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(CARRIER_RETRY_SECS)) {
+        if !chain_checked {
+            match check_chain() {
+                Ok(()) => chain_checked = true,
+                Err(e) => eprintln!("the EVM endpoint did not answer ({e:#}); driving only Neptune-side steps"),
+            }
+        }
+        // The first pass drives the open deals before the carrier is tried (its first try may
+        // wait minutes for the user's approval in Home).
+        if carrier.is_none() && !first_pass && tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(CARRIER_RETRY_SECS)) {
             // The first try waits for the user's approval in Home; later ones only briefly.
             let wait = if tried.is_none() { Duration::from_secs(280) } else { Duration::from_secs(5) };
             tried = Some(Instant::now());
@@ -201,7 +219,7 @@ fn main() -> Result<()> {
             println!("offers published ({})", config.offers.len());
         }
 
-        if let Some(carrier) = &carrier {
+        if let Some(carrier) = carrier.as_ref().filter(|_| chain_checked) {
             for sealed in carrier.recv(deals_topic).unwrap_or_default() {
                 let Ok(plain) = open(&key, &sealed) else { continue };
                 if let Err(e) = handle(&plain, &key, net, &chains, &config.offers, &ids, &mut deals, &finished, carrier, deals_topic) {
@@ -213,6 +231,7 @@ fn main() -> Result<()> {
         let mut order: Vec<&mut Deal> = deals.values_mut().collect();
         order.sort_by_key(|d| !d.settles_funds());
         for deal in order {
+            deal.evm_unchecked = !chain_checked;
             match deal.poll(&key, net, &chains) {
                 Ok(Some(bytes)) => {
                     deal.last_sent = Some(evm_htlc::hex(&bytes));
@@ -240,7 +259,8 @@ fn main() -> Result<()> {
                 Err(e) => eprintln!("restoring this wallet's swap locks: {e:#}"),
             }
         }
-        for r in recovered.iter_mut() {
+        // Found locks read the EVM chain: only once it is checked.
+        for r in recovered.iter_mut().filter(|_| chain_checked) {
             let before = r.clone();
             if let Err(e) = r.poll(&chains) {
                 r.line = format!("{e:#}");
@@ -276,6 +296,7 @@ fn main() -> Result<()> {
             !done
         });
         finished.retain(|_, expires_at| *expires_at > now_secs());
+        first_pass = false;
         std::thread::sleep(Duration::from_secs(3));
     }
 }

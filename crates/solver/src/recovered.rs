@@ -100,7 +100,7 @@ impl Recovered {
                 let spent = c.neptune.call("htlc_spent", json!({ "swap_id": swap_id }))?;
                 if self.settled_npt(&spent) {
                     self.done = true;
-                } else if now * 1000 >= refund_after_ms && due {
+                } else if spent["spent"] != true && now * 1000 >= refund_after_ms && due {
                     c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
                     self.asked_at = Some(now);
                     self.line = "NPT refund submitted".into();
@@ -140,7 +140,7 @@ impl Recovered {
                 let spent = c.neptune.call("htlc_spent", json!({ "note": note, "from_height": from_height }))?;
                 if self.settled_npt(&spent) {
                     self.done = self.evm_lock.is_none() || self.evm_settled;
-                } else if let (Some(secret), true) = (secret, due) {
+                } else if let (Some(secret), true, false) = (secret, due, spent["spent"] == true) {
                     // The claim stays open past the refund time (it races the user's refund
                     // then): still tried.
                     let body = json!({ "note": note, "preimage": &hex(&secret)[2..], "claim_index": claim_index, "fee": intents_protocol::npt_claim_fee(now * 1000, note["refund_after_ms"].as_u64().unwrap_or(0)), "from_height": from_height });
