@@ -66,8 +66,10 @@ accepting and refuses a quote that asks the user for more than `MAX_PREMIUM_WEI`
 | Not there in time | the solver locks nothing; the user refunds its NPT | the app locks nothing; the solver refunds its NPT |
 | Taken back when unbound | by the app while it refunds its NPT | by the solver while it waits for the user's lock |
 
-Both sides lock only while the lock still lands by `lockBy` (5 min to spare for the solver, an
-approval's 10 min for the app). Tested end to end both ways on the local chains
+The solver locks only while 5 minutes are left before `lockBy`. The app locks until `lockBy`
+itself (the chain's least lock time still left); a Wallet approval that takes long can land
+the lock after it, which leaves the premium unbound (it then goes back to its poster) and the
+swap otherwise as it was. Tested end to end both ways on the local chains
 (`crates/intents-ui/tests/swap_e2e.rs`); the payouts in every case by the contract's unit and
 invariant tests.
 
