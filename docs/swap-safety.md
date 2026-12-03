@@ -70,20 +70,34 @@ shorter one, and the NPT giver reveals the secret by claiming it.
 
 ## 5. Chain reorganisations
 
-- Neptune: a lock counts at a set depth on the receiver's own node (`min_depth`).
+- Neptune: a lock counts at a set depth on the receiver's own node (`min_depth`). Every swap
+  read rests on one tip read when it runs: the blocks searched are walked whole, each linked to
+  the one before, up to that tip; a gap or an unlinked block is an error, never "found" or
+  "not found". A claim or refund is built only on that tip's mutator set. A lock place found
+  before is read again on every use.
 - Base: the app waits 20 blocks under the solver's lock (from the lock's own block) before
   revealing, reads the lock again right before the claim goes out (`ready_to_reveal`), and
-  counts its own claim done at 20 blocks.
+  counts its own claim done at 20 blocks. A Base refund counts done only on a `Refunded` log
+  20 blocks deep. A Base lock that reads as absent past its refund time (a reorganisation
+  dropped it) is not refunded; its swap ends only after 20 blocks of absence and the
+  counterparty's NPT refund time, and the ending names the contract, the lock id and the
+  refund time, so it can be refunded by hand if it appears.
 
 ## 6. Fee spikes near a timeout
 
 - The claim margin (1 h on Base) is there so a claim confirms before a refund can race it.
-- **A claim is a reveal as soon as it leaves the page**: its calldata carries the secret, so a
-  claim that reverts or is not mined has still exposed it. The swap flow must keep claiming
-  (with a higher fee if needed) until it lands, and never treat a failed claim as "safe to
-  wait for my Neptune refund".
+- **A claim on Base reveals the secret once it is broadcast.** It names its own gas, so the
+  host makes no estimate and its calldata reaches no endpoint before the person approves it.
+  It is asked for only while the margin plus an approval's lifetime (10 min) is left, by the
+  later of Base's clock and the computer's; after the approval Base's clock is read again,
+  and it goes out only with the margin whole. Once broadcast it is sent again only while it
+  can still land (Base's clock before the refund time). From the Neptune refund time a swap
+  still claiming takes its NPT back.
+- The solver does the same with its own claim: kept by hash before it is sent, sent again only
+  after ten minutes and only before the refund time.
+- A Neptune claim pays more as its deadline nears (0.05 NPT, up to 0.5 in its last half hour).
 - **Open:** a fee-bump policy for Base claims through Wallet, and a Neptune fee that follows
-  the network (fixed at 0.05 NPT in tests).
+  the network.
 
 ## 6b. Never giving up money that is owed
 
@@ -92,9 +106,9 @@ From the independent review of the in-app swap flow (2026-11-17):
   the refund time still pays the solver, so the user's NPT must still be claimed: the app
   searches the `Claimed` log (from a block kept before its own lock went out) before every
   Base refund and when it finds the lock spent.
-- **Re-check before revealing.** The claim on Base is sent only after the lock is read again
-  and still leaves time to claim safely (`may_reveal`); the swap is saved as "claim sent"
-  before the secret leaves the page, and from then on the claim is retried, never dropped.
+- **Re-check before revealing.** The claim on Base is asked for only after the lock is read
+  again and still leaves time to claim safely (section 6); the swap is saved before the
+  request and again, with the claim's hash, as soon as it is broadcast.
 - **A Neptune claim or refund counts once the lock is spent on chain** (`htlc_spent`), not
   when it is submitted; it is submitted again until then.
 - **A lock note holds exactly one native coin of the amount.** Another coin under a type
@@ -106,6 +120,17 @@ From the independent review of the in-app swap flow (2026-11-17):
 - **Messages are sent again** while unanswered (the carrier gives no delivery receipt).
 - **A late Base lock is not made**: less than the chain's least lock time left means nothing
   is locked.
+
+## 6c. Restoring from the seed
+
+Every NPT lock carries, in its own transaction, the giver's record (the coin's opening, its
+refund key and the secret) sealed to a key from the giver's seed, and the note sealed to the
+receiver's note key (named in its quote or accept). The receiver checks that its sealed copy
+is there before it locks anything. A wallet with no swap file (a seed imported again, a lost
+folder) runs `htlc_restore`, which finds both kinds on chain; the app and the solver then
+finish each: an own lock is taken back at its refund time, a lock for this wallet is claimed
+with the secret published on Base, and the wallet's own Base lock under that hash lock is
+taken back if no one claimed it. A missing swap file is never read as "no swaps".
 
 ## 7. Someone claiming on the user's behalf
 
@@ -119,6 +144,9 @@ From the independent review of the in-app swap flow (2026-11-17):
 
 - Every message is a signed, canonical envelope from a `did:key`, size-bounded, checked
   before parsing, and sealed to its recipient when private. A fresh `did:key` per intent.
+- **What a fresh identity does not hide:** a Home's swaps share one Wallet account, which the
+  solver sees in every accept and as a party to the lock on chain; and the gateway stamps one
+  sender id per app launch on the deals topic. A solver can therefore link one Home's swaps.
 - Quotes and intents expire (at most an hour ahead); an accept must answer the exact quote
   and intent it names.
 
@@ -163,11 +191,21 @@ fuzz test checks that only the exact secret opens a lock and only before its tim
 - **One swap at a time.** The app starts no new swap while one is open, so one Wallet wait
   never holds up another swap's deadlines (older open swaps found in the journal run in
   order of their deadlines).
-- **"Never reached the chain"** for an NPT lock is decided only when this Home's node has
-  blocks from at least six hours past the refund time; a node behind or syncing decides
-  nothing.
+- **"Never reached the chain"** for an NPT lock is not decided from a node's view: from six
+  hours past the refund time the lock is made impossible instead (one of its inputs is spent
+  back to the wallet, `htlc_cancel`), and the swap ends only once that spend is settled. A
+  lock that shows up after all is refunded.
+- **Bitcoin** (the crate; no caller yet): a claim takes only a funding output checked for the
+  lock's script and at least the agreed amount (`Htlc::verify_funding`).
 
 ## Before main net
 
 An independent audit of the Neptune lock script (including its SHA-256 in tasm), the contract,
 the timeout rules and the Runtime patch; the open items above closed; small amounts first.
+
+Open from the review of December 2026: a second source per EVM chain (from the host) that
+reads and claims are checked against; a party that composes a Neptune block can still make a
+lock unspendable (both parties know its opening); a user who receives NPT must have the app
+open within the claim window (a watchtower would remove that); coins at or below the
+lustration barrier are not yet lustrated; a per-message sender id on the carrier; the
+lockfile's RustSec advisories.

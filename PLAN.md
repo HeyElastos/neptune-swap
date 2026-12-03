@@ -28,8 +28,11 @@ Neptune side.
 5. **Drop before parse.** Every inbound message must be encrypted to us and carry a
    valid DID signature, under a hard size limit, or it is dropped unread. Parsing of
    intents and quotes happens inside the WASM sandbox, never in the provider.
-6. **One-time user DIDs.** Each intent uses a fresh `did:key`, so solvers cannot link a
-   user's trades. Solvers keep long-lived DIDs (their reputation).
+6. **One-time user DIDs.** Each intent uses a fresh `did:key`, so readers of the topic cannot
+   link a user's intents by their signer. It does not hide a user from its counterparty: a
+   Home's swaps share one Wallet account, which the solver sees in every accept and as a
+   party to the lock on chain, and the gateway stamps one sender id per app launch on the
+   deals topic. Solvers keep long-lived DIDs (their reputation).
 7. **Nothing on-chain that need not be.** UTXO notifications go off-chain to the
    recipient's DID (Neptune `EncryptedUtxoNotification`), with a fresh receiving
    address per payment. A static address in a DID document would make all payments
@@ -48,7 +51,7 @@ Neptune side.
 | `capsule/` | WASM, runtime sandbox | UI: create intent, compare quotes, follow the swap. Parses all inbound messages. |
 | `neptune` provider | native, behind `POST /api/provider/neptune/<op>` | Wallet, scanning, tx building, proving, HTLC scripts, off-chain notifications. Ops: `balance`, `new_receive`, `build_tx`, `prove`, `submit`, `htlc_lock`, `htlc_claim`, `htlc_refund`. |
 | Solver kit | native daemon with its own DID | Listens on the intent topic, quotes, runs both legs. We run the first solver ourselves (no liquidity otherwise). |
-| Chain providers | native, DID-addressed | BTC/ETH watching so a user can check the solver's lock before revealing the preimage. Light client (BTC SPV, Ethereum light client), not a trusted RPC. |
+| Chain providers | native, DID-addressed | BTC/ETH watching so a user can check the solver's lock before revealing the preimage. Today: Neptune reads come from this Home's own node, each bound to one tip and walked whole (a remote node starts no swap); EVM reads come from the host's one endpoint per chain. A second source per chain (and light clients) is the plan. |
 
 ## Swap flow (NPT ↔ ELA/BTC/ETH/USDC)
 

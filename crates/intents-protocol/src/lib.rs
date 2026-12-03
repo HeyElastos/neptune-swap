@@ -4,8 +4,9 @@
 //! back) to a few solver DIDs. Solvers answer with a [`Quote`]. The user picks
 //! one with an [`Accept`]. Solvers may also publish standing [`Offer`]s on a
 //! public topic, signed but not sealed, so users see who trades at what rate. Every message travels as a [`Signed`] envelope from a
-//! `did:key` (Ed25519); a user signs each intent with a fresh key so solvers
-//! cannot link one user's trades.
+//! `did:key` (Ed25519); a user signs each intent with a fresh key, so readers of
+//! the topic cannot link one user's intents by their signer. A counterparty can:
+//! a Home's swaps share one Wallet account, seen in every accept.
 //!
 //! # What binds what
 //!
