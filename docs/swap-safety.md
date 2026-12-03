@@ -222,5 +222,5 @@ Open from the review of December 2026: the signed claim sent through the second 
 well; a party that composes a Neptune block can still make a
 lock unspendable (both parties know its opening); a user who receives NPT must have the app
 open within the claim window (a watchtower would remove that); coins at or below the
-lustration barrier are not yet lustrated; a per-message sender id on the carrier; the
+lustration barrier are left out of payments and locks rather than lustrated; a per-message sender id on the carrier; the
 lockfile's RustSec advisories.

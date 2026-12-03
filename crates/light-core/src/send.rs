@@ -98,6 +98,20 @@ impl LightWallet {
         Ok(SpendPlan { coins: chosen, index_sets, amount, fee })
     }
 
+    /// The unspent coins that must lustrate when spent, under the chain's `barrier` (see
+    /// [`lustration_barrier`]): this wallet builds no lustration announcement, so it leaves
+    /// them out of what it plans rather than build a transaction the chain refuses.
+    pub fn must_lustrate(&self, barrier: Option<u64>) -> Vec<Digest> {
+        let Some(barrier) = barrier else { return vec![] };
+        self.state
+            .coins
+            .iter()
+            .filter(|c| c.spent_height.is_none())
+            .filter(|c| crate::index_set_of(c).aocl_range().map_or(true, |(low, _)| low <= barrier))
+            .map(|c| c.index_set_hash)
+            .collect()
+    }
+
     /// Spends the one unspent coin whose index set hashes to `index_set_hash`, whole, less
     /// `fee`: how a lock that never landed is made impossible (its input spent back).
     pub fn plan_coin(&self, index_set_hash: Digest, fee: &str) -> Result<SpendPlan> {
@@ -311,4 +325,16 @@ pub async fn prove_collection(witness: PrimitiveWitness, network: Network, heigh
         "the proofs do not verify; nothing was sent"
     );
     Ok(transaction)
+}
+
+/// The lustration barrier the chain enforces after `block`: an input whose possible AOCL
+/// places reach down to it or below must lustrate. None before the rule's first block.
+pub fn lustration_barrier(block: &neptune_rpc_api::model::wallet::block::RpcWalletBlock, network: Network) -> Option<u64> {
+    let height: u64 = block.kernel.header.height.into();
+    let first: u64 = neptune_consensus::consensus_rule_set::ConsensusRuleSet::first_lustration_block(network).into();
+    if height < first {
+        return None;
+    }
+    let pow: neptune_consensus::block::block_header::BlockPow = block.kernel.header.pow.clone().into();
+    pow.lustration_status().ok().map(|status| status.max_lustrating_aocl_leaf_index)
 }

@@ -278,7 +278,7 @@ impl Wallets {
         );
         // Never the coins of a lock already sent and not yet mined.
         let locked: Vec<_> = self.book(network_id)?.locks.iter().flat_map(|l| l.inputs.iter()).filter_map(|h| light_core::neptune_wallet::twenty_first::prelude::Digest::try_from_hex(h).ok()).collect();
-        let plan = wallet.plan_spend_avoiding(amount, fee, now_ms, &locked)?;
+        let plan = super::plan_around(&wallet, node, locked, amount, fee, now_ms)?;
         let inputs: Vec<String> = plan.coins.iter().map(|&i| wallet.state().coins[i].index_set_hash.to_hex()).collect();
         // The wallet's own membership proofs when it has them: the node then
         // does not learn which coins fund the lock.

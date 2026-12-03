@@ -512,7 +512,7 @@ impl Wallets {
     pub fn send(&self, network_id: &str, network: Network, to: &str, amount: &str, fee: &str, now_ms: u64, node: &dyn Node) -> Result<Value> {
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
         self.catch_up(network_id, &mut wallet, node)?;
-        let plan = wallet.plan_spend(amount, fee, now_ms)?;
+        let plan = plan_around(&wallet, node, vec![], amount, fee, now_ms)?;
         let basis = match wallet.own_basis(&plan) {
             Some(own) => own,
             None => wallet.node_basis(
@@ -755,6 +755,22 @@ fn anchor_at_genesis(wallet: &mut LightWallet, network: Network) -> Result<()> {
         wallet.start_at(&light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock::from(&genesis))?;
     }
     Ok(())
+}
+
+/// Plans `amount` + `fee` around the coins in `avoid` (a sent lock's, not yet mined) and the
+/// coins that must lustrate under the chain's barrier at the node's tip (this wallet builds no
+/// lustration announcement), saying so when that leaves too little.
+pub(crate) fn plan_around(wallet: &LightWallet, node: &dyn Node, mut avoid: Vec<light_core::neptune_wallet::twenty_first::prelude::Digest>, amount: &str, fee: &str, now_ms: u64) -> Result<light_core::send::SpendPlan> {
+    let barrier = tip_block(node).ok().and_then(|tip| light_core::send::lustration_barrier(&tip, wallet.network()));
+    let lustrating = wallet.must_lustrate(barrier);
+    avoid.extend(lustrating.iter().copied());
+    wallet.plan_spend_avoiding(amount, fee, now_ms, &avoid).map_err(|e| {
+        if lustrating.is_empty() {
+            e
+        } else {
+            e.context(format!("{} coin(s) from before the chain's lustration barrier cannot be spent by this wallet yet", lustrating.len()))
+        }
+    })
 }
 
 fn tip_block(node: &dyn Node) -> Result<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock> {
