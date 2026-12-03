@@ -1078,6 +1078,17 @@ mod tests {
         assert!(wallets.swap_save("neptune-main", id, serde_json::json!("text")).is_err(), "an object");
         let big = serde_json::json!({ "x": "a".repeat(40 * 1024) });
         assert!(wallets.swap_save("neptune-main", id, big).is_err(), "bounded");
+        // Full: finished records make room, but never one that ended on a lock it could not
+        // find (it names that lock), nor an open one.
+        let absent = "aa".repeat(8);
+        wallets.swap_save("neptune-main", &absent, serde_json::json!({ "step": "failed", "lock_absent": true })).unwrap();
+        for i in 0..198u32 {
+            wallets.swap_save("neptune-main", &format!("{i:016x}"), serde_json::json!({ "step": "done" })).unwrap();
+        }
+        wallets.swap_save("neptune-main", &"bb".repeat(8), serde_json::json!({ "step": "asked" })).unwrap();
+        let swaps = wallets.swap_list("neptune-main").unwrap()["swaps"].as_object().unwrap().clone();
+        assert_eq!(swaps.len(), 3, "the finished ones made room");
+        assert!(swaps.contains_key(&absent) && swaps.contains_key(id));
         fs::remove_dir_all(root).unwrap();
     }
 

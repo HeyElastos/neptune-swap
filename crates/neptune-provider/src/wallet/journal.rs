@@ -31,8 +31,12 @@ impl Wallets {
         ensure!(serde_json::to_vec(&record)?.len() <= RECORD_MAX_BYTES, "the swap record is too large");
         let mut journal = self.journal(network_id)?;
         if !journal.contains_key(id) && journal.len() >= RECORDS_MAX {
-            // Room for a new swap: drop finished ones (never an open one, which may hold funds).
-            journal.retain(|_, r| !matches!(r["step"].as_str(), Some("done" | "failed")));
+            // Room for a new swap: drop finished ones (never an open one, which may hold funds,
+            // nor one that ended on a lock it could not find: its record names that lock).
+            journal.retain(|_, r| {
+                let finished = matches!(r["step"].as_str(), Some("done" | "failed")) || r["recovered"]["done"] == true;
+                !finished || r["lock_absent"] == true
+            });
         }
         ensure!(journal.contains_key(id) || journal.len() < RECORDS_MAX, "too many open swap records");
         journal.insert(id.to_string(), record);

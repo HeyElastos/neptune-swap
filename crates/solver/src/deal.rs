@@ -99,6 +99,12 @@ pub struct Deal {
     /// That claim as signed: its hash and when it was sent. Kept before it is sent.
     #[serde(default)]
     claim_tx: Option<(String, u64)>,
+    /// The solver gives EVM: when its EVM refund was last sent, and the first block at which
+    /// its EVM lock read as absent past the refund time.
+    #[serde(default)]
+    evm_refund_sent: Option<u64>,
+    #[serde(default)]
+    absent_since: Option<u64>,
     pub line: String,
 }
 
@@ -192,6 +198,8 @@ impl Deal {
             watch_only: false,
             claim_sent: false,
             claim_tx: None,
+            evm_refund_sent: None,
+            absent_since: None,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -532,9 +540,25 @@ impl Deal {
             self.stage = Stage::Settling;
             self.line = "the user claimed; NPT claim submitted".into();
         } else if c.evm.now()? >= self.evm_refund_after {
+            let view = lock_view(c.evm, &id)?;
+            if view.sender == [0; 20] {
+                // No such lock on chain (a reorganisation dropped it): nothing to refund. Ended
+                // only once it read absent for the confirmation depth and the user's NPT refund
+                // time has come: until then a claim of it may still show up.
+                let latest = c.evm.block_number()?;
+                let since = *self.absent_since.get_or_insert(latest);
+                if latest.saturating_sub(since) + 1 >= self.intent.body.other_chain().confirmations() && now_secs() * 1000 >= self.neptune_refund_ms {
+                    self.stage = Stage::Failed;
+                    self.line = format!("our EVM lock {} was not found on chain; anyone may refund it at the swap contract if it appears", hex(&id));
+                } else {
+                    self.line = "our EVM lock is not on chain; watching for it and for a claim of it".into();
+                }
+                return Ok(());
+            }
+            self.absent_since = None;
             // Spent already (our refund, or anyone's on our behalf): done once its `Refunded`
-            // log is deep; never sent twice.
-            if lock_view(c.evm, &id)?.spent {
+            // log is deep.
+            if view.spent {
                 match self.log_block(c, b"Refunded(bytes32)", &id)? {
                     Some(at) if self.deep(c, at)? => {
                         self.stage = Stage::Done;
@@ -544,8 +568,13 @@ impl Deal {
                 }
                 return Ok(());
             }
-            c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::refund(&id))?;
-            self.line = "the user never claimed; EVM refund sent".into();
+            // Sent again only if it has not landed in a while: never a second refund queued
+            // behind the first.
+            if self.evm_refund_sent.is_none_or(|at| now_secs() >= at + 10 * 60) {
+                c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::refund(&id))?;
+                self.evm_refund_sent = Some(now_secs());
+                self.line = "the user never claimed; EVM refund sent".into();
+            }
         }
         Ok(())
     }
@@ -811,6 +840,8 @@ mod tests {
             watch_only: false,
             claim_sent: false,
             claim_tx: None,
+            evm_refund_sent: None,
+            absent_since: None,
             line: "EVM locked".into(),
         }
     }

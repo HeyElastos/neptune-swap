@@ -269,6 +269,11 @@ pub async fn claimed_secret(namespace: &str, id: &Word, hash_lock: &Word, from_b
     find_log(namespace, b"Claimed(bytes32,bytes32)", id, from_block, token, |logs| secret_from_logs(logs, &HTLC_ADDRESS, id, hash_lock)).await
 }
 
+/// The block the `Refunded` log of `id` is in, if refunded.
+pub async fn refunded_block(namespace: &str, id: &Word, from_block: u64, token: &str) -> Result<Option<u64>, String> {
+    find_log(namespace, b"Refunded(bytes32)", id, from_block, token, first_block).await
+}
+
 /// Whether a `Refunded` log for `id` exists.
 pub async fn refunded(namespace: &str, id: &Word, from_block: u64, token: &str) -> Result<bool, String> {
     Ok(find_log(namespace, b"Refunded(bytes32)", id, from_block, token, |logs| logs.as_array().filter(|l| !l.is_empty()).map(|_| ())).await?.is_some())

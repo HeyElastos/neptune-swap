@@ -55,12 +55,12 @@ pub fn from_restore(reply: &Value) -> Vec<Recovered> {
             refund_after_ms: o["refund_after_ms"].as_u64()?,
             hash_lock: o["hash_lock"].as_str()?.to_string(),
         };
-        Some(new(format!("recovered-own-{swap_id}"), lock))
+        Some(new(format!("e1{swap_id}"), lock))
     });
     let received = reply["received"].as_array().into_iter().flatten().filter_map(|r| {
         let hash = r["note"]["hash_lock"].as_str()?.get(..16)?.to_string();
         let lock = Lock::Received { note: r["note"].clone(), claim_index: r["claim_index"].as_u64()?, from_height: r["from_height"].as_u64().unwrap_or(1) };
-        Some(new(format!("recovered-received-{hash}"), lock))
+        Some(new(format!("e2{hash}"), lock))
     });
     own.chain(received).collect()
 }
@@ -225,9 +225,9 @@ mod tests {
     fn a_restore_reply_becomes_swaps_to_finish() {
         let found = from_restore(&reply());
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].id, "recovered-own-aa11");
+        assert_eq!(found[0].id, "e1aa11");
         assert!(matches!(&found[1].lock, Lock::Received { claim_index: 4, from_height: 7, .. }));
-        assert_eq!(found[1].id, format!("recovered-received-{}", "2".repeat(16)));
+        assert_eq!(found[1].id, format!("e2{}", "2".repeat(16)));
     }
 
     #[test]

@@ -112,6 +112,13 @@ pub struct Swap {
     /// empty when the broadcast gave no clear answer.
     #[serde(default)]
     pub claim_hash: Option<String>,
+    /// Gets NPT: the first block at which this swap's Base lock read as absent past its
+    /// refund time, and whether the swap ended so (its record is then kept for good: it
+    /// names the lock, which anyone may refund by hand if it appears).
+    #[serde(default)]
+    pub absent_since: Option<u64>,
+    #[serde(default)]
+    pub lock_absent: bool,
     /// Gets NPT: the NPT claim (or, giving NPT, the refund) was submitted; it counts once
     /// the lock is seen spent on chain.
     #[serde(default)]
@@ -189,6 +196,8 @@ impl Swap {
             accepted_at: 0,
             claim_sent: false,
             claim_hash: None,
+            absent_since: None,
+            lock_absent: false,
             submitted_at: None,
             last_sent: None,
             lock_broadcast: false,

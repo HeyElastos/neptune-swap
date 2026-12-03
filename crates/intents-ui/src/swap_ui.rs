@@ -739,18 +739,46 @@ async fn step(
                 return Ok(());
             }
             if swap.step == Step::RefundingEvm {
-                if evm_leg::lock_view(ns, &id, token).await?.spent {
-                    // Spent: finished only with a Refunded log; otherwise a claim's log is late
-                    // and the secret is looked for again.
-                    if evm_leg::refunded(ns, &id, swap.evm_from_block(), token).await? {
-                        swap.finish(format!("{} is back in your Wallet account. The swap did not happen.", swap.give_label()));
+                let view = evm_leg::lock_view(ns, &id, token).await?;
+                let latest = evm_leg::latest_block(ns, token).await?;
+                let needed = swap.intent().other_chain().confirmations();
+                if view.sender == [0; 20] {
+                    // No such lock on chain (a reorganisation dropped it): nothing to refund. Ended
+                    // only once it read absent for the confirmation depth, and only after the
+                    // trader's NPT refund time: until then a claim of it may still show up.
+                    let since = *swap.absent_since.get_or_insert(latest);
+                    let refund_after = swap.evm_refund_after().unwrap_or(0);
+                    if latest.saturating_sub(since) + 1 < needed || swap.neptune_refund_ms().is_some_and(|ms| now * 1000 < ms) {
+                        swap.line = "Your Base lock was not found on chain; still watching for it and for a claim of it.".into();
+                        return Ok(());
+                    }
+                    swap.lock_absent = true;
+                    swap.fail(format!(
+                        "Your Base lock was not found on chain, so nothing was refunded. If it ever appears, anyone may refund it at the swap contract {} (lock id {}) from {}.",
+                        evm_htlc::hex(&evm_htlc::HTLC_ADDRESS),
+                        evm_htlc::hex(&id),
+                        runtime::format_time(refund_after * 1000)
+                    ));
+                    return Ok(());
+                }
+                swap.absent_since = None;
+                if view.spent {
+                    // Spent: finished only on a Refunded log deep enough; otherwise a claim's log
+                    // is late and the secret is looked for again.
+                    if let Some(at) = evm_leg::refunded_block(ns, &id, swap.evm_from_block(), token).await? {
+                        let depth = latest.saturating_sub(at) + 1;
+                        if depth >= needed {
+                            swap.finish(format!("{} is back in your Wallet account. The swap did not happen.", swap.give_label()));
+                        } else {
+                            swap.line = format!("Your Base refund is in a block; waiting for confirmations ({depth}/{needed}).");
+                        }
                         return Ok(());
                     }
                     return Err("The Base lock is spent; reading the chain again for the secret.".into());
                 }
                 let account = account_for(state, swap)?;
                 evm_leg::send(ns, &account, &swap.evm_refund_tx()?, token, &waiting).await?;
-                swap.finish(format!("{} is back in your Wallet account. The swap did not happen.", swap.give_label()));
+                swap.line = "Your Base refund is sent; waiting for confirmations.".into();
             }
         }
         Step::ClaimingNpt => {

@@ -65,12 +65,12 @@ pub fn from_restore(reply: &Value) -> Vec<Recovered> {
     let new = |id: String, lock: Lock| Recovered { id, lock, line: "found on chain".into(), done: false, asked_at: None, evm_lock: None, evm_settled: false };
     let own = reply["own"].as_array().into_iter().flatten().filter_map(|o| {
         let swap_id = o["swap_id"].as_str()?.to_string();
-        Some(new(format!("recovered-own-{swap_id}"), Lock::Own { swap_id, refund_after_ms: o["refund_after_ms"].as_u64()? }))
+        Some(new(format!("e1{swap_id}"), Lock::Own { swap_id, refund_after_ms: o["refund_after_ms"].as_u64()? }))
     });
     let received = reply["received"].as_array().into_iter().flatten().filter_map(|r| {
         let hash = r["note"]["hash_lock"].as_str()?.get(..16)?.to_string();
         let lock = Lock::Received { note: r["note"].clone(), claim_index: r["claim_index"].as_u64()?, from_height: r["from_height"].as_u64().unwrap_or(1) };
-        Some(new(format!("recovered-received-{hash}"), lock))
+        Some(new(format!("e2{hash}"), lock))
     });
     own.chain(received).collect()
 }
@@ -185,7 +185,7 @@ mod tests {
             "received": [{ "note": { "hash_lock": "22".repeat(32) }, "claim_index": 4, "from_height": 7 }],
         });
         let found = from_restore(&reply);
-        assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["recovered-own-aa11", &format!("recovered-received-{}", "2".repeat(16))]);
+        assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["e1aa11", &format!("e2{}", "2".repeat(16))]);
         let back: Recovered = serde_json::from_value(json!(found[1])).unwrap();
         assert_eq!(back, found[1]);
     }
