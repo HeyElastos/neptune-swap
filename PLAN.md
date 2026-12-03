@@ -90,6 +90,12 @@ where a fix needs something outside this repository:
 - 16: the lockfile's RustSec advisories need a dependency update (downloads).
 - The signed claim is not yet sent through the second Base source as well (host work).
 
+An independent review of all those fixes (2026-12-03) found 36 more issues (one lock per
+swap, coins held while a transaction is out, restore checks, claims that replace stuck ones,
+the lock approval that never stuck, refunds never held back by the second source, and more);
+all are fixed or written down in docs/swap-safety.md. Next: a review of those fixes, a live
+swap in the dev Home in both directions, then the push.
+
 Host side (our runtime patch): a transaction may name its gas limit (the chain provider then
 makes no estimate); a second Base source (`BASE_SECOND_RPC_URL`) that app reads can name;
 carrier reads that skipped messages cannot shorten; a sender id per swap; `htlc_restore` and
