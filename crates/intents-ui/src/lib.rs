@@ -383,6 +383,9 @@ async fn load_status(weak: Weak<AppWindow>, token: Option<String>) {
     let index = app.get_network_index() as usize;
     let Some(network) = app.get_networks().row_data(index) else { return };
     set_node(&app, "idle", "Checking…", "");
+    // Open swaps on this network pick up where they were, whatever the node's status says:
+    // the journal is the provider's, not the node's.
+    app.invoke_swap_resume();
     drop(app);
     let reply = runtime::provider("status", &json!({ "network": network.as_str() }), &token.unwrap_or_default()).await;
     let Some(app) = weak.upgrade() else { return };
@@ -391,8 +394,6 @@ async fn load_status(weak: Weak<AppWindow>, token: Option<String>) {
             let height = data["height"].as_u64().unwrap_or_default();
             let label = network_short(&network);
             set_node(&app, "ok", label, &format!("Your node on {network} is at block {}. It only connects out.", group_thousands(height)));
-            // An open swap on this network picks up where it was.
-            app.invoke_swap_resume();
         }
         Err(e) => {
             let detail = NODE_MESSAGES.iter().find(|(code, _)| *code == e.code).map_or(e.message.as_str(), |m| m.1);

@@ -29,6 +29,8 @@ use crate::neptune::{npt_text, Provider};
 
 /// How long a quote stands.
 const QUOTE_SECS: u64 = 300;
+/// Time quoted on top of the least EVM lock time for the user's Wallet approval.
+const APPROVAL_SLACK_SECS: u64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,7 +147,9 @@ impl Deal {
         };
         let evm_key = no0x(&c.wallet.address);
         let (claim_key, refund_key) = if solver_gives_npt { (evm_key, neptune_key) } else { (neptune_key, evm_key) };
-        let other_lock_secs = other.min_lock_secs();
+        // More than the least lock time: the user's EVM lock waits for its Wallet approval,
+        // and must still leave the least lock time when it goes out.
+        let other_lock_secs = other.min_lock_secs() + APPROVAL_SLACK_SECS;
         let body = Quote {
             v: PROTOCOL_VERSION,
             intent: intent.digest.clone(),

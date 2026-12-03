@@ -40,12 +40,15 @@ struct Ctx {
     trouble: Option<String>,
     /// Finished swaps kept in the journal, for the history in Activity.
     history: Vec<Swap>,
+    /// The network whose journal this page has read: until then no new swap is sent, since
+    /// an open swap of an earlier page may wait in it.
+    resumed: Option<String>,
 }
 
 type Shared = Rc<RefCell<Ctx>>;
 
 pub fn wire(app: &AppWindow, token: Option<String>, account: Rc<RefCell<Option<Account>>>) {
-    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![] }));
+    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![], resumed: None }));
     {
         let (weak, state) = (app.as_weak(), state.clone());
         app.on_send_swap(move || crate::spawn(send(weak.clone(), state.clone())));
@@ -94,6 +97,12 @@ async fn send(weak: Weak<AppWindow>, state: Shared) {
     let (ready, why) = send_state(&app, account.as_ref(), token.is_some());
     if !ready || state.borrow().swaps.iter().any(Swap::open_ended) {
         app.set_form_error(if ready { "Finish the swap in progress first.".to_string() } else { why }.into());
+        return;
+    }
+    // The journal, not this page's list, says whether a swap is open.
+    if state.borrow().resumed != wallet_ui::network(&app) {
+        app.set_form_error("Reading your open swaps first; try again in a moment.".into());
+        app.invoke_swap_resume();
         return;
     }
     let Some(solver) = offers_ui::reviewed_solver(&app) else {
@@ -162,11 +171,26 @@ async fn resume(weak: Weak<AppWindow>, state: Shared) {
     let Some(app) = weak.upgrade() else { return };
     let (Some(network), Some(token)) = (wallet_ui::network(&app), state.borrow().token.clone()) else { return };
     drop(app);
-    let list = match runtime::provider("swap_list", &json!({ "network": network }), &token).await {
+    let Some(open) = read_journal(&weak, &state, &network, &token).await else { return };
+    if open.is_empty() || state.borrow().running {
+        // A loop already runs: it picks up what the journal holds on its next pass.
+        return;
+    }
+    state.borrow_mut().swaps = open;
+    if let Some(app) = weak.upgrade() {
+        render(&app, &state);
+    }
+    run(weak, state, network, token).await;
+}
+
+/// Reads the journal: keeps its finished swaps as history, marks it read for this network,
+/// and returns its open swaps, oldest deadline first (`None` when it could not be read).
+async fn read_journal(weak: &Weak<AppWindow>, state: &Shared, network: &str, token: &str) -> Option<Vec<Swap>> {
+    let list = match runtime::provider("swap_list", &json!({ "network": network }), token).await {
         Ok(list) => list,
         Err(e) => {
             state.borrow_mut().trouble = Some(format!("Could not read your swaps: {}", e.message));
-            return;
+            return None;
         }
     };
     let records = list["swaps"].as_object().cloned().unwrap_or_default();
@@ -188,19 +212,16 @@ async fn resume(weak: Weak<AppWindow>, state: Shared) {
     if unreadable > 0 {
         state.borrow_mut().trouble = Some(format!("{unreadable} kept swap record(s) could not be read by this version of the app."));
     }
-    state.borrow_mut().history = finished;
-    if let Some(app) = weak.upgrade() {
-        render(&app, &state);
+    {
+        let mut s = state.borrow_mut();
+        s.history = finished;
+        s.resumed = Some(network.to_string());
     }
-    if open.is_empty() || state.borrow().running {
-        return;
+    if let Some(app) = weak.upgrade() {
+        render(&app, state);
     }
     open.sort_by_key(|s| s.intent().expires_at);
-    state.borrow_mut().swaps = open;
-    if let Some(app) = weak.upgrade() {
-        render(&app, &state);
-    }
-    run(weak, state, network, token).await;
+    Some(open)
 }
 
 async fn deliver(token: &str, main_net: bool, sealed: &[u8]) -> Result<(), String> {
@@ -291,6 +312,13 @@ async fn run(weak: Weak<AppWindow>, state: Shared, network: String, token: Strin
         return;
     }
     loop {
+        // Every open swap in the journal is driven, also one another page added: so the
+        // topic is read for all of them, and no message is taken for a swap nobody drives.
+        if let Some(open) = read_journal(&weak, &state, &network, &token).await {
+            let mut s = state.borrow_mut();
+            let new: Vec<Swap> = open.into_iter().filter(|o| !s.swaps.iter().any(|w| w.id == o.id)).collect();
+            s.swaps.extend(new);
+        }
         let swaps = state.borrow().swaps.clone();
         if !swaps.iter().any(Swap::open_ended) {
             break;

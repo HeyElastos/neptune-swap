@@ -471,7 +471,10 @@ impl Swap {
         self.neptune_refund_ms = Some(refund_ms);
         self.evm_refund_after = Some(refund_after);
         self.step = Step::LockingEvm;
-        self.line = "The trader's NPT is locked for you. Locking on Base: approve it in the Wallet app.".into();
+        self.line = format!(
+            "The trader's NPT is locked for you. Locking on Base: approve it in the Wallet app. Then keep Neptune Swap open until {}: it claims your NPT as soon as the trader takes their side.",
+            self.present_until().unwrap_or_default()
+        );
         Ok(true)
     }
 
@@ -504,6 +507,12 @@ impl Swap {
         Ok(evm_htlc::lock_id(&me, &receiver, &token, self.intent.body.give_amount.units(), &hash_lock, self.evm_refund_after.ok_or("no refund time")?))
     }
 
+    /// Gets NPT: until when this page must be able to claim the NPT (the trader's NPT refund
+    /// opens then), as a time people read. Nothing claims for a closed page yet.
+    pub fn present_until(&self) -> Option<String> {
+        self.neptune_refund_ms.map(|ms| crate::runtime::format_time(ms.saturating_sub(intents_protocol::NEPTUNE_SETTLE_SECS * 1000)))
+    }
+
     /// The Base lock landed in `block`: the `evm_locked` message for the solver.
     pub fn evm_lock_sent(&mut self, block: u64, now: u64) -> Result<Vec<u8>, String> {
         let id = self.planned_evm_id()?;
@@ -512,7 +521,10 @@ impl Swap {
         self.evm_id = Some(hex(&id)[2..].to_string());
         self.evm_from_block = Some(self.evm_from_block.map_or(block, |b| b.min(block)));
         self.step = Step::AwaitSecret;
-        self.line = "Your side is locked. Waiting for the trader to take theirs.".into();
+        self.line = format!(
+            "Your side is locked. Waiting for the trader to take theirs. Keep Neptune Swap open until {}.",
+            self.present_until().unwrap_or_default()
+        );
         Ok(sealed)
     }
 
