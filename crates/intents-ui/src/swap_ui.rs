@@ -732,6 +732,12 @@ async fn step(
                 swap.line = "Too late to lock on Base safely; nothing of yours was locked there. The trader's NPT goes back to it.".into();
                 return Ok(());
             }
+            // The trader's NPT lock checked again right before ours goes out: still there, deep,
+            // and spendable (its membership proof verifies: a block composer can freeze a lock).
+            let again = provider("htlc_check", network, swap.npt_check_request()?, token).await?;
+            if again["deep_enough"] != true {
+                return Err("Checking the trader's NPT lock again before locking yours…".into());
+            }
             let account = account_for(state, swap)?;
             // Where to look for the solver's claim from, kept before the lock goes out.
             swap.watch_from(evm_leg::latest_block(ns, token).await?);

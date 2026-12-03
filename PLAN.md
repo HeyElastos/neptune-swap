@@ -588,8 +588,19 @@ side, here Neptune, and the ELA side is just a key nobody holds alone.
 - Unlike today's HTLC (whose claim publishes nothing on Neptune), these paths must publish a
   value: Neptune transaction kernels carry public announcements, and the lock script can
   require one.
+- **Review notes (December 2026), to settle before this is built:**
+  - A kernel timestamp bounds a spend from one side only, so "before T" and "after T"
+    overlap for days, and a refund can be mined long after it was made. Three paths on one
+    output therefore let a share be published while a competing path is still open. The
+    cancel should be a transaction of its own, moving the coin to an output with only the
+    refund and punish paths, and no share is published until that confirms.
+  - The design must say, for every state of the swap, what each party does when the other
+    stays silent (in particular the NPT giver after `r` was sent).
+  - With both spends in the mempool a third party can learn both shares: the claim and
+    the refund must never both be broadcastable at once.
 - **Rogue keys:** before any ELA is paid, each party proves it knows its share (a
-  signature with `xe` over `Pe`, with `xn` over `Pn`, bound to the deal). Without that, the
+  signature with `xe` over `Pe`, with `xn` over `Pn`, bound to the whole deal: roles,
+  points and times; the NPT giver has the other party's proof before it locks). Without that, the
   NPT giver could pick `Pn = Q − Pe` for a `q` it knows, making `P = Q` its key alone, and
   take the ELA. The same check guards the other direction.
 - The cost: P-256 scalar multiplication in tasm (256-bit field arithmetic on u32 limbs;

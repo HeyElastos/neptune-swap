@@ -34,7 +34,10 @@ the proof, and an authorization cannot be reused (the issuer's UTXO is gone). M-
 M independent parties.
 
 There are no announcements: any transaction, even one with no nUSDC coin (where this script
-never runs), can carry any announcement, so announcements could not prove the supply. There
+never runs), can carry any announcement, so announcements could not prove the supply. (The
+review of December 2026 noted that the rule as written covers more than its Rust reference
+can test today: lists the reference has not authenticated. The reference must check those
+before the tasm script is held to it.) There
 is no owner who can change the rule (the program is fixed by its hash), no fee, no pause, no
 blacklist and no upgrade. Spending a holder's UTXO still needs its lock script (the holder's
 key); this rule governs amounts only.

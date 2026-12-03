@@ -279,6 +279,17 @@ impl LightWallet {
         Ok((details, note))
     }
 
+    /// Whether the node's membership proof of a located lock verifies against the node's
+    /// mutator set: a lock whose filter indices a block composer set is in no such proof.
+    pub fn htlc_member(note: &HtlcNote, located: Located, snapshot: &RpcMsMembershipSnapshot) -> bool {
+        let Some(proof) = snapshot.membership_proofs.first() else { return false };
+        let mutator_set: MutatorSetAccumulator = snapshot.synced_mutator_set.clone().into();
+        proof
+            .clone()
+            .extract_ms_membership_proof(located.aocl_index, note.sender_randomness, note.receiver_preimage)
+            .is_some_and(|membership| mutator_set.verify(Tip5::hash(&note.utxo), &membership))
+    }
+
     /// Spends a located lock to this wallet's receiving address, less `fee`.
     /// Returns the assembled primitive witness (prove it with
     /// `send::prove_witness`): a refund's witness commits to that kernel.

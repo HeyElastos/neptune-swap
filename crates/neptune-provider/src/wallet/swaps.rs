@@ -623,7 +623,16 @@ impl Wallets {
                     "the lock does not carry its note for this wallet"
                 );
                 let depth = tip.height.saturating_sub(at.height) + 1;
-                json!({ "found": true, "depth": depth, "deep_enough": depth >= min_depth, "height": at.height, "refund_after_ms": note.refund_after_ms, "tip": tip.height })
+                // Deep enough also means spendable: its membership proof must verify (a party
+                // that composes a block can set a lock's filter indices and freeze it). A proof
+                // that cannot be had counts as "not yet", never as a verdict.
+                let member = depth >= min_depth
+                    && node
+                        .call(rpc::restore_membership_proof_request(vec![LightWallet::htlc_index_set(&note, at)]))
+                        .ok()
+                        .and_then(|reply| rpc::parse_membership_snapshot(&reply).ok())
+                        .is_some_and(|snapshot| LightWallet::htlc_member(&note, at, &snapshot));
+                json!({ "found": true, "depth": depth, "deep_enough": member, "spendable": member, "height": at.height, "refund_after_ms": note.refund_after_ms, "tip": tip.height })
             }
             None => json!({ "found": false, "deep_enough": false, "refund_after_ms": note.refund_after_ms, "tip": tip.height }),
         })
@@ -818,8 +827,13 @@ mod tests {
 
         let nau = |n: &HtlcNote| n.utxo.get_native_currency_amount().to_nau().to_string();
         let check = |n: &HtlcNote, index| receiver.htlc_check(NET, NETWORK, n.clone(), 1, &n.hash_lock, index, &nau(n), 0, 1, &node);
-        assert_eq!(check(&first, 0).unwrap()["deep_enough"], true);
-        assert_eq!(check(&second, 1).unwrap()["deep_enough"], true);
+        // Found and deep; spendable only on a membership proof, which this test chain cannot
+        // serve: a proof that cannot be had is "not yet", never a yes.
+        for (n, index) in [(&first, 0), (&second, 1)] {
+            let answer = check(n, index).unwrap();
+            assert_eq!((answer["found"].as_bool(), answer["deep_enough"].as_bool()), (Some(true), Some(false)), "{answer}");
+            assert!(answer["depth"].as_u64().unwrap() >= 1);
+        }
         assert!(check(&bare, 0).unwrap_err().to_string().contains("does not carry its note"));
 
         // The giver's folder is gone: its seed finds its locks and their secrets again.
