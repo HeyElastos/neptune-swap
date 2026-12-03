@@ -61,6 +61,9 @@ struct ProviderConfig {
 struct EvmConfig {
     rpc: String,
     key: String,
+    /// A second, independent endpoint of the same chain (on this machine too).
+    #[serde(default)]
+    second_rpc: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -107,6 +110,7 @@ fn main() -> Result<()> {
         config: config.provider.config.clone(),
     };
     let evm = Node::local(&config.evm.rpc)?;
+    let evm2 = config.evm.second_rpc.as_deref().map(Node::local).transpose()?;
     let wallet = Wallet::from_hex(&config.evm.key)?;
     // A loopback RPC is not proof of a test chain (a local full node, a fork of Base): the
     // chain must also be young and carry a test chain's id. Checked in the loop, after the open
@@ -114,6 +118,14 @@ fn main() -> Result<()> {
     // out. Until it is checked, deals run only steps that touch Neptune alone.
     let check_chain = || -> anyhow::Result<()> {
         let (height, chain_id) = (evm.block_number()?, evm.chain_id()?);
+        // A second endpoint must be on the same chain.
+        if let Some(evm2) = &evm2 {
+            let second = evm2.chain_id()?;
+            if second != chain_id {
+                eprintln!("the second EVM endpoint is on chain {second}, the first on {chain_id}");
+                std::process::exit(1);
+            }
+        }
         if height < 1_000_000 && matches!(chain_id, 8453 | 31337) {
             Ok(())
         } else {
@@ -122,7 +134,7 @@ fn main() -> Result<()> {
         }
     };
     let mut chain_checked = false;
-    let chains = Chains { neptune: &neptune, evm: &evm, wallet: &wallet };
+    let chains = Chains { neptune: &neptune, evm: &evm, wallet: &wallet, evm2: evm2.as_ref() };
 
     // The carrier is reached inside the loop, after the open deals load: a carrier that is
     // down must not keep their claims and refunds from being driven.

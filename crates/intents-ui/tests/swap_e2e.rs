@@ -101,6 +101,9 @@ struct World {
     user_npt: Provider,
     solver_npt: Provider,
     evm: Node,
+    /// The solver's second endpoint (the same local chain here: the checks run, the plumbing
+    /// is what is tested).
+    evm2: Node,
     user_wallet: Wallet,
     solver_wallet: Wallet,
     solver_key: SigningKey,
@@ -117,6 +120,7 @@ impl World {
             user_npt: provider(user),
             solver_npt: provider(solver),
             evm,
+            evm2: Node::local("http://127.0.0.1:8545")?,
             user_wallet: Wallet::from_hex(USER_EVM_KEY)?,
             solver_wallet: Wallet::from_hex(SOLVER_EVM_KEY)?,
             solver_key: SigningKey::from_bytes(&[0x5a; 32]),
@@ -124,7 +128,7 @@ impl World {
     }
 
     fn chains(&self) -> Chains<'_> {
-        Chains { neptune: &self.solver_npt, evm: &self.evm, wallet: &self.solver_wallet }
+        Chains { neptune: &self.solver_npt, evm: &self.evm, wallet: &self.solver_wallet, evm2: Some(&self.evm2) }
     }
 
     fn solver_did(&self) -> String {

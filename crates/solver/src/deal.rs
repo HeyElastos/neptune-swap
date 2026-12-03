@@ -70,6 +70,9 @@ pub struct Chains<'a> {
     pub neptune: &'a Provider,
     pub evm: &'a Node,
     pub wallet: &'a Wallet,
+    /// A second, independent endpoint of the same EVM chain, when configured: the user's lock
+    /// must read the same on it, in the same block, before the secret goes out.
+    pub evm2: Option<&'a Node>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -744,8 +747,24 @@ impl Deal {
         let id = self.evm_id.context("no EVM lock")?;
         let accept = self.accept()?.clone();
         let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
-        let logs = c.evm.logs(&HTLC_ADDRESS, &evm_htlc::keccak(b"Claimed(bytes32,bytes32)"), &id, self.evm_from_block.context("no EVM lock")?)?;
-        if let Some(secret) = logs.iter().find_map(|l| evm_htlc::claimed_secret(&l.as_log(), &HTLC_ADDRESS, &id, &hash_lock)) {
+        // The secret from either endpoint: it counts only if it opens the hash lock, so an
+        // endpoint can hide it, never forge it.
+        let from = self.evm_from_block.context("no EVM lock")?;
+        let topic = evm_htlc::keccak(b"Claimed(bytes32,bytes32)");
+        let find = |evm: &Node| -> Result<Option<Word>> {
+            Ok(evm.logs(&HTLC_ADDRESS, &topic, &id, from)?.iter().find_map(|l| evm_htlc::claimed_secret(&l.as_log(), &HTLC_ADDRESS, &id, &hash_lock)))
+        };
+        let first = find(c.evm);
+        let secret = match (&first, c.evm2) {
+            (Ok(Some(secret)), _) => Some(*secret),
+            (_, Some(evm2)) => match (find(evm2), first) {
+                (Ok(found), _) => found,
+                (Err(_), Err(e)) => return Err(e),
+                (Err(_), Ok(found)) => found,
+            },
+            (_, None) => first?,
+        };
+        if let Some(secret) = secret {
             // The lock read first: a claim of ours that landed with its answer lost (or anyone's
             // spend) is never claimed again; the deal settles on what the chain shows.
             let spent = c.neptune.call("htlc_spent", json!({ "note": self.note.clone().context("no note")?, "from_height": self.from_height }))?;
@@ -917,6 +936,17 @@ impl Deal {
             self.line = "the user's EVM lock is not in a block yet".into();
             return Ok(());
         };
+        // The second endpoint must show the same lock in the same block; depth is the lesser.
+        let mut latest = latest;
+        if let Some(evm2) = c.evm2 {
+            let locked2 = evm2.logs(&HTLC_ADDRESS, &evm_htlc::keccak(b"Locked(bytes32,address,address,address,uint256,bytes32,uint64)"), &id, from)?;
+            let at2 = locked2.iter().filter(|l| l.address == HTLC_ADDRESS).filter_map(|l| l.block).max();
+            if lock_view(evm2, &id)? != view || at2 != Some(at) {
+                self.line = "the two EVM endpoints disagree about the user's lock; not claiming".into();
+                return Ok(());
+            }
+            latest = latest.min(evm2.block_number()?);
+        }
         if latest.saturating_sub(at) + 1 < self.intent.body.other_chain().confirmations() {
             self.line = "the user's EVM lock is good; waiting for confirmations".into();
             return Ok(());
@@ -1169,7 +1199,7 @@ mod tests {
         let mut deal = a_deal();
         due(&mut deal);
         assert!(deal.npt_exposure() > 0);
-        let c = Chains { neptune: &never, evm: &evm, wallet: &wallet };
+        let c = Chains { neptune: &never, evm: &evm, wallet: &wallet, evm2: None };
         deal.poll(&key, Net::Test, &c).unwrap();
         deal.poll(&key, Net::Test, &c).unwrap();
         assert_eq!(deal.stage, Stage::Failed, "closed: the daemon frees its slot");
@@ -1180,7 +1210,7 @@ mod tests {
         let sent = fake_provider("sent", r#"{"found":true,"height":3,"aocl_index":0,"depth":3,"tip":5}"#, "{}");
         let mut deal = a_deal();
         due(&mut deal);
-        deal.poll(&key, Net::Test, &Chains { neptune: &sent, evm: &evm, wallet: &wallet }).unwrap();
+        deal.poll(&key, Net::Test, &Chains { neptune: &sent, evm: &evm, wallet: &wallet, evm2: None }).unwrap();
         assert_eq!(deal.stage, Stage::Settling);
         assert!(std::fs::read_to_string(sent.data.join("ops")).unwrap().contains("htlc_refund"));
         for p in [never, sent] {
@@ -1206,7 +1236,7 @@ mod tests {
         let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
         let key = SigningKey::from_bytes(&[7; 32]);
         let sent = fake_provider("unchecked", r#"{"found":true,"height":3,"aocl_index":0,"depth":3,"tip":5}"#, "{}");
-        let c = Chains { neptune: &sent, evm: &evm, wallet: &wallet };
+        let c = Chains { neptune: &sent, evm: &evm, wallet: &wallet, evm2: None };
         let mut deal = a_deal();
         std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
         (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_unchecked) = (Stage::AwaitEvm, Some("aa".repeat(8)), 1_000, true);
@@ -1230,7 +1260,7 @@ mod tests {
         let mut deal = a_deal();
         (deal.stage, deal.note) = (Stage::AwaitNpt, Some(json!({"amount": "1"})));
         deal.quote.body.expires_at = now_secs() - 3 * 3600 - 1;
-        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet, evm2: None }).unwrap();
         assert_eq!(deal.stage, Stage::Failed, "{}", deal.line);
         assert!(std::fs::read_to_string(provider.data.join("ops")).is_err(), "no chain search for a lock past its time");
         std::fs::remove_dir_all(provider.data).unwrap();
@@ -1245,7 +1275,7 @@ mod tests {
             let provider = fake_provider(name, "{}", &spent);
             let mut deal = a_deal();
             (deal.stage, deal.submitted) = (Stage::Settling, Some((now_secs(), true)));
-            deal.settle(&Chains { neptune: &provider, evm: &evm, wallet: &wallet }, now_secs()).unwrap();
+            deal.settle(&Chains { neptune: &provider, evm: &evm, wallet: &wallet, evm2: None }, now_secs()).unwrap();
             assert_eq!(deal.stage == Stage::Done, done, "{name}: {}", deal.line);
             std::fs::remove_dir_all(provider.data).unwrap();
         }
@@ -1271,7 +1301,7 @@ mod tests {
             let mut deal = a_deal();
             std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
             (deal.stage, deal.swap_id, deal.neptune_refund_ms) = (Stage::AwaitEvm, Some("aa".repeat(8)), 1_000);
-            deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+            deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet, evm2: None }).unwrap();
             assert_eq!(deal.stage, stage, "{name}: {}", deal.line);
             let ops = std::fs::read_to_string(provider.data.join("ops")).unwrap();
             assert_eq!(ops.contains("htlc_cancel"), asked, "{name}");
@@ -1359,7 +1389,7 @@ mod tests {
             deal.claim_sent = true;
             deal.claim_tx = kept.map(|at| (format!("0x{}", "cd".repeat(32)), at));
             deal.claim_nonce = kept.map(|_| (5, 100));
-            deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+            deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet, evm2: None }).unwrap();
             let sent = asked.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction");
             assert_eq!(sent, again, "{name}: {}", deal.line);
             if again && kept.is_some() {
@@ -1394,7 +1424,7 @@ mod tests {
         std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
         (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_from_block) = (Stage::ClaimEvm, Some("aa".repeat(8)), 4_000_000_000_000, Some(1));
         (deal.claim_sent, deal.claim_tx, deal.claim_nonce) = (true, Some((format!("0x{}", "cd".repeat(32)), now - CLAIM_RESEND_SECS - 1)), Some((5, 100)));
-        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet, evm2: None }).unwrap();
         assert_eq!(deal.claim_nonce, Some((9, 1)));
         std::fs::remove_dir_all(provider.data).unwrap();
 
