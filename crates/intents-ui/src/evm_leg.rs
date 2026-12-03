@@ -42,9 +42,15 @@ pub struct Tx {
     /// Native coin sent with the call, in wei.
     pub value: u128,
     pub data: Vec<u8>,
+    /// A gas limit named with the transaction. Wallet then makes no estimate, so the data
+    /// reaches no endpoint before it is approved: a claim's data is the secret.
+    pub gas: Option<u64>,
     /// What the user is approving, in words.
     pub what: String,
 }
+
+/// Gas named for a claim: well above what the swap contract's claim uses with a token.
+pub const CLAIM_GAS: u64 = 200_000;
 
 /// The contract an `evm_locked` message names must be the swap contract itself. Any other
 /// address is refused, even one holding the same code: its creation code could have
@@ -67,20 +73,20 @@ pub fn token_of(chain: Chain, symbol: &str) -> Result<Option<Address>, String> {
 pub fn lock_txs(token: Option<Address>, amount: u128, receiver: &Address, hash_lock: &Word, refund_after: u64, label: &str) -> Vec<Tx> {
     let contract = &HTLC_ADDRESS;
     match token {
-        None => vec![Tx { to: *contract, value: amount, data: evm_htlc::lock(receiver, hash_lock, refund_after), what: format!("Lock {label} for the swap") }],
+        None => vec![Tx { to: *contract, value: amount, data: evm_htlc::lock(receiver, hash_lock, refund_after), gas: None, what: format!("Lock {label} for the swap") }],
         Some(token) => vec![
-            Tx { to: token, value: 0, data: evm_htlc::approve(contract, amount), what: format!("Allow the swap contract to take exactly {label}") },
-            Tx { to: *contract, value: 0, data: evm_htlc::lock_token(&token, amount, receiver, hash_lock, refund_after), what: format!("Lock {label} for the swap") },
+            Tx { to: token, value: 0, data: evm_htlc::approve(contract, amount), gas: None, what: format!("Allow the swap contract to take exactly {label}") },
+            Tx { to: *contract, value: 0, data: evm_htlc::lock_token(&token, amount, receiver, hash_lock, refund_after), gas: None, what: format!("Lock {label} for the swap") },
         ],
     }
 }
 
 pub fn claim_tx(id: &Word, secret: &Word, label: &str) -> Tx {
-    Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::claim(id, secret), what: format!("Claim {label}") }
+    Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::claim(id, secret), gas: Some(CLAIM_GAS), what: format!("Claim {label}") }
 }
 
 pub fn refund_tx(id: &Word, label: &str) -> Tx {
-    Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::refund(id), what: format!("Take back {label}") }
+    Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::refund(id), gas: None, what: format!("Take back {label}") }
 }
 
 /// What a counterparty's lock must be, from the agreed terms.
@@ -268,20 +274,39 @@ pub async fn refunded(namespace: &str, id: &Word, from_block: u64, token: &str) 
     Ok(find_log(namespace, b"Refunded(bytes32)", id, from_block, token, |logs| logs.as_array().filter(|l| !l.is_empty()).map(|_| ())).await?.is_some())
 }
 
-/// Sends `tx` from `account`: Wallet shows it and the user approves, then it is broadcast
-/// and its receipt awaited. Returns the transaction hash. `waiting` gets a line for the
-/// screen at each stage. Returns the transaction's hash and block.
+/// A transaction that did not go out, or that may have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// Refused or stopped before the broadcast was asked for: nothing reached the chain.
+    NotSent(String),
+    /// The broadcast was asked for and gave no clear answer: it may be on its way.
+    Unknown(String),
+}
+
+impl SendError {
+    pub fn message(self) -> String {
+        match self {
+            SendError::NotSent(m) | SendError::Unknown(m) => m,
+        }
+    }
+}
+
+/// Asks Wallet for `tx` from `account`, waits for the user's approval, then broadcasts it and
+/// returns its hash. `waiting` gets a line for the screen at each stage.
 ///
-/// A claim is a reveal as soon as it leaves the page: its calldata carries the secret, and
-/// a claim that reverts or is not mined has still shown it to Wallet, the RPC and, once
-/// broadcast, everyone. The swap flow must then keep claiming until it lands, and never
-/// treat an error here as "safe to wait for the Neptune refund".
-pub async fn send(namespace: &str, account: &Account, tx: &Tx, token: &str, waiting: &dyn Fn(String)) -> Result<Sent, String> {
+/// `still_safe`, when given, is asked with Base's clock read again after the approval, right
+/// before the broadcast: a claim approved late must not go out (its calldata is the secret).
+/// No clock, or a no, and nothing is broadcast.
+pub async fn broadcast(namespace: &str, account: &Account, tx: &Tx, token: &str, waiting: &dyn Fn(String), still_safe: Option<&dyn Fn(u64) -> bool>) -> Result<String, SendError> {
     let (page_url, origin) = runtime::page_and_origin();
     let from = hex(&account.address);
+    let mut call = json!({ "from": from, "to": hex(&tx.to), "value": format!("0x{:x}", tx.value), "data": hex(&tx.data) });
+    if let Some(gas) = tx.gas {
+        call["gas"] = json!(format!("0x{gas:x}"));
+    }
     let body = json!({
         "method": "eth_sendTransaction",
-        "params": [{ "from": from, "to": hex(&tx.to), "value": format!("0x{:x}", tx.value), "data": hex(&tx.data) }],
+        "params": [call],
         "account_id": account.id,
         "chain_namespace": namespace,
         "address": from,
@@ -291,27 +316,49 @@ pub async fn send(namespace: &str, account: &Account, tx: &Tx, token: &str, wait
     waiting(format!("{}: approve it in the Wallet app…", tx.what));
     let asked = runtime::gateway("POST", &format!("{BRIDGE}/request-transaction"), Some(&body), token)
         .await
-        .map_err(|e| format!("elastOS Wallet: {}", e.message))?;
+        .map_err(|e| SendError::NotSent(format!("elastOS Wallet: {}", e.message)))?;
     let request_id = asked["approval_request"]["request_id"].as_str().unwrap_or_default().to_string();
     if request_id.is_empty() {
-        return Err("elastOS Wallet did not open an approval.".into());
+        return Err(SendError::NotSent("elastOS Wallet did not open an approval.".into()));
     }
-    wait_approval(&request_id, token).await?;
+    wait_approval(&request_id, token).await.map_err(SendError::NotSent)?;
+    if let Some(still_safe) = still_safe {
+        let chain_now = chain_time(namespace, token).await.map_err(SendError::NotSent)?;
+        if !still_safe(chain_now) {
+            return Err(SendError::NotSent(format!("{}: approved too late to send safely; not sent.", tx.what)));
+        }
+    }
     waiting(format!("{}: sending…", tx.what));
     let sent = runtime::gateway("POST", &format!("{BRIDGE}/broadcast-transaction"), Some(&json!({ "request_id": request_id })), token)
         .await
-        .map_err(|e| format!("elastOS Wallet: {}", e.message))?;
-    let hash = sent["transaction_hash"].as_str().filter(|h| parse_word(h).is_some()).ok_or("elastOS Wallet sent no transaction hash.")?.to_string();
-    waiting(format!("{}: waiting for the chain…", tx.what));
+        .map_err(|e| SendError::Unknown(format!("elastOS Wallet: {}", e.message)))?;
+    sent["transaction_hash"].as_str().filter(|h| parse_word(h).is_some()).map(str::to_string).ok_or(SendError::Unknown("elastOS Wallet sent no transaction hash.".into()))
+}
+
+/// A transaction's outcome on chain: None while it is not mined (or cannot be read), then
+/// whether it succeeded.
+pub async fn receipt(namespace: &str, hash: &str, token: &str) -> Option<bool> {
+    receipt_ok(&read(namespace, "eth_getTransactionReceipt", json!([hash]), token).await.ok()?)
+}
+
+/// Waits (up to nine minutes) for `hash` to be mined.
+pub async fn wait_mined(namespace: &str, hash: &str, what: &str, token: &str, waiting: &dyn Fn(String)) -> Result<Sent, String> {
+    waiting(format!("{what}: waiting for the chain…"));
     for _ in 0..180 {
         let receipt = read(namespace, "eth_getTransactionReceipt", json!([hash]), token).await.unwrap_or(Value::Null);
         match receipt_ok(&receipt) {
-            Some(true) => return Ok(Sent { block: quantity(&receipt["blockNumber"]).unwrap_or(0), hash }),
-            Some(false) => return Err(format!("{}: the chain refused it (reverted).", tx.what)),
+            Some(true) => return Ok(Sent { block: quantity(&receipt["blockNumber"]).unwrap_or(0), hash: hash.to_string() }),
+            Some(false) => return Err(format!("{what}: the chain refused it (reverted).")),
             None => runtime::sleep_ms(3_000).await,
         }
     }
-    Err(format!("{}: not mined within nine minutes; it may still land.", tx.what))
+    Err(format!("{what}: not mined within nine minutes; it may still land."))
+}
+
+/// Sends `tx` (a lock or a refund, never a claim): approval, broadcast, then its receipt.
+pub async fn send(namespace: &str, account: &Account, tx: &Tx, token: &str, waiting: &dyn Fn(String)) -> Result<Sent, String> {
+    let hash = broadcast(namespace, account, tx, token, waiting, None).await.map_err(SendError::message)?;
+    wait_mined(namespace, &hash, &tx.what, token, waiting).await
 }
 
 #[cfg(test)]
@@ -388,6 +435,7 @@ mod tests {
         assert!(check_named_contract("0xcccccccccccccccccccccccccccccccccccccccc").is_err());
         assert!(check_named_contract("nonsense").is_err());
         assert_eq!(claim_tx(&[1; 32], &[2; 32], "x").to, HTLC_ADDRESS);
+        assert_eq!(claim_tx(&[1; 32], &[2; 32], "x").gas, Some(CLAIM_GAS), "a claim names its gas: no estimate sees the secret");
         assert_eq!(refund_tx(&[1; 32], "x").to, HTLC_ADDRESS);
     }
 

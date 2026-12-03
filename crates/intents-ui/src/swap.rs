@@ -32,6 +32,10 @@ const NPT_LOCK_WAIT_SECS: u64 = 3 * 3600;
 /// Slack for the solver's clock when it sets its NPT refund time.
 const CLOCK_SLACK_SECS: u64 = 600;
 
+/// How long a Wallet approval may take (`evm_leg::wait_approval` waits this long). A claim is
+/// asked for only while it could still land safely after an approval this late.
+pub const APPROVAL_SECS: u64 = 600;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
@@ -100,9 +104,14 @@ pub struct Swap {
     /// The provider job proving a Neptune transaction of this swap.
     pub job: Option<String>,
     accepted_at: u64,
-    /// Gives NPT: the claim on Base has gone to Wallet, so the secret counts as revealed.
+    /// Gives NPT: the claim on Base was asked of Wallet. Its calldata reached no endpoint
+    /// unless it was also broadcast (`claim_hash`).
     #[serde(default)]
     pub claim_sent: bool,
+    /// Gives NPT: the claim was broadcast, so the secret counts as revealed. Its hash, or
+    /// empty when the broadcast gave no clear answer.
+    #[serde(default)]
+    pub claim_hash: Option<String>,
     /// Gets NPT: the NPT claim (or, giving NPT, the refund) was submitted; it counts once
     /// the lock is seen spent on chain.
     #[serde(default)]
@@ -179,6 +188,7 @@ impl Swap {
             job: None,
             accepted_at: 0,
             claim_sent: false,
+            claim_hash: None,
             submitted_at: None,
             last_sent: None,
             lock_broadcast: false,
@@ -250,7 +260,7 @@ impl Swap {
         self.accept.clone().ok_or("no accept".into())
     }
 
-    fn fail(&mut self, why: impl Into<String>) {
+    pub fn fail(&mut self, why: impl Into<String>) {
         self.step = Step::Failed;
         self.line = why.into();
     }
@@ -425,7 +435,8 @@ impl Swap {
     /// is not the agreed lock (then wait for the NPT refund; never claim).
     pub fn check_evm_lock(&mut self, view: &LockView, confirmations: u64, now: u64) -> Result<bool, String> {
         let neptune_refund = self.neptune_refund_ms.ok_or("no NPT lock")? / 1000;
-        if let Err(why) = evm_leg::check_lock(view, &self.expected_evm_lock()?, self.other(), neptune_refund, now) {
+        // With room for the approval: the claim is asked for only if it could land after it.
+        if let Err(why) = evm_leg::check_lock(view, &self.expected_evm_lock()?, self.other(), neptune_refund, now.saturating_add(APPROVAL_SECS)) {
             // Not claimed, ever, unless a corrected lock comes; the NPT comes back at its timeout.
             self.line = format!("{why} Not claiming; your NPT comes back after its timeout.");
             self.step = Step::CheckEvmLock;
@@ -442,14 +453,21 @@ impl Swap {
         Ok(true)
     }
 
-    /// Right before the claim goes to Wallet: the lock as read now must still be the agreed
-    /// one with time to claim safely. Then `claim_sent` is set (save the swap before sending):
-    /// from here the secret counts as revealed and the claim is retried, never re-checked.
-    pub fn ready_to_reveal(&mut self, view: &LockView, now: u64) -> Result<(), String> {
-        if self.claim_sent {
-            return Ok(());
+    /// Right before the claim is asked of Wallet, with the lock as read now and Base's clock
+    /// (`chain_now`) beside the computer's (`local_now`).
+    ///
+    /// Not broadcast yet: the lock must still be the agreed one, with time to claim safely
+    /// after an approval as late as [`APPROVAL_SECS`]; else back to waiting for the NPT
+    /// refund. Then `claim_sent` is set (save the swap before asking).
+    ///
+    /// Broadcast already (the secret is out): asked again only while it can still land, the
+    /// lock unspent and Base's clock before its refund time; never after.
+    pub fn ready_to_reveal(&mut self, view: &LockView, chain_now: u64, local_now: u64) -> Result<(), String> {
+        if self.claim_hash.is_some() {
+            return Self::may_claim_again(view, chain_now);
         }
         let neptune_refund = self.neptune_refund_ms.ok_or("no NPT lock")? / 1000;
+        let now = intents_protocol::reveal_clock(chain_now, local_now).saturating_add(APPROVAL_SECS);
         if let Err(why) = evm_leg::check_lock(view, &self.expected_evm_lock()?, self.other(), neptune_refund, now) {
             self.step = Step::CheckEvmLock;
             self.line = format!("{why} Not claiming; your NPT comes back after its timeout.");
@@ -459,9 +477,50 @@ impl Swap {
         Ok(())
     }
 
+    /// Whether a claim already broadcast may be sent again: only while it can land.
+    pub fn may_claim_again(view: &LockView, chain_now: u64) -> Result<(), String> {
+        if view.spent {
+            Err("The Base lock is already spent.".into())
+        } else if chain_now >= view.refund_after {
+            Err("Your claim on Base can no longer land; your NPT is taken back at its timeout.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether a claim may go out now, judged again by Base's clock after the approval: the
+    /// first only with time to claim safely, a repeat only before the refund time.
+    pub fn still_safe_to_send(&self, chain_now: u64, local_now: u64) -> bool {
+        let Some(refund_after) = self.evm_refund_after else { return false };
+        match self.claim_hash {
+            Some(_) => chain_now < refund_after,
+            None => may_reveal(self.other(), refund_after, intents_protocol::reveal_clock(chain_now, local_now)),
+        }
+    }
+
+    /// The claim was broadcast (`hash` empty when the answer was lost): the secret is out.
+    pub fn claim_broadcast(&mut self, hash: String) {
+        self.claim_sent = true;
+        self.claim_hash = Some(hash);
+    }
+
+    /// From the Neptune refund time on, a swap still claiming takes its NPT back: no claim can
+    /// land on Base by then. Called by the driver once the lock was read (or could not be).
+    pub fn leave_claiming_for_refund(&mut self, now: u64) -> bool {
+        if self.step == Step::Claiming && self.neptune_refund_ms.is_some_and(|ms| now.saturating_mul(1000) >= ms) {
+            self.step = Step::RefundingNpt;
+            self.line = "The claim on Base did not land in time. Taking your NPT back.".into();
+            return true;
+        }
+        false
+    }
+
     /// The claim on Base with the secret (from the provider's `htlc_secret`). From the moment
     /// this goes to Wallet the secret counts as revealed: keep claiming until it lands.
     pub fn claim_tx(&self, secret: &Word) -> Result<Tx, String> {
+        if self.step != Step::Claiming {
+            return Err("not claiming".into());
+        }
         let id = self.evm_id().ok_or("no Base lock")?;
         if evm_htlc::hash_lock(secret) != self.expected_evm_lock()?.hash_lock {
             return Err("the provider's secret does not open this lock".into());
@@ -704,8 +763,9 @@ impl Swap {
         let before = self.step;
         let late = chain_now.max(now);
         match self.step {
-            // Not sent yet, and too late to reveal safely: back to waiting for the NPT refund.
-            Step::Claiming if !self.claim_sent && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late)) => {
+            // Not broadcast, and too late to reveal safely after an approval: back to waiting
+            // for the NPT refund.
+            Step::Claiming if self.claim_hash.is_none() && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late.saturating_add(APPROVAL_SECS))) => {
                 self.step = Step::CheckEvmLock;
                 self.line = "Too late to claim on Base safely. Your NPT comes back after its timeout.".into();
             }
@@ -899,14 +959,36 @@ mod tests {
         assert_eq!(swap.step, Step::Claiming);
         // Right before revealing, the lock is read again: spent or late means no claim.
         let spent = LockView { spent: true, ..view.clone() };
-        assert!(swap.ready_to_reveal(&spent, NOW).is_err());
+        assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
         assert_eq!((swap.step, swap.claim_sent), (Step::CheckEvmLock, false));
         swap.step = Step::Claiming;
-        assert!(swap.ready_to_reveal(&view, NOW + 2 * H).is_err(), "no time left to claim safely");
+        // No request once the margin and an approval's lifetime are gone, by either clock.
+        let edge = NOW + 2 * H - Chain::Base.claim_margin_secs() - APPROVAL_SECS;
+        assert!(swap.ready_to_reveal(&view, edge + 1, 0).unwrap_err().contains("Too little time"));
         swap.step = Step::Claiming;
-        swap.ready_to_reveal(&view, NOW).unwrap();
-        assert!(swap.claim_sent);
-        assert!(swap.ready_to_reveal(&spent, NOW + 3 * H).is_ok(), "once sent, keep claiming");
+        assert!(swap.ready_to_reveal(&view, 0, edge + 1).is_err(), "a lagging chain clock never makes a late reveal look early");
+        swap.step = Step::Claiming;
+        swap.ready_to_reveal(&view, edge, edge).unwrap();
+        assert!(swap.claim_sent && swap.claim_hash.is_none());
+        // Approved: sent first only while the margin is whole, by Base's clock read again.
+        assert!(swap.still_safe_to_send(edge + APPROVAL_SECS, 0));
+        assert!(!swap.still_safe_to_send(edge + APPROVAL_SECS + 1, 0));
+        assert!(!swap.still_safe_to_send(0, edge + APPROVAL_SECS + 1));
+        // Asked but not broadcast: checked again before the next request.
+        assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
+        assert_eq!(swap.step, Step::CheckEvmLock);
+        swap.step = Step::Claiming;
+        // Broadcast: kept claiming while it can land, never once it cannot, nor on a spent lock.
+        swap.claim_broadcast("0xab".into());
+        assert!(swap.ready_to_reveal(&view, NOW + 2 * H - 1, NOW + 9 * H).is_ok());
+        assert!(swap.ready_to_reveal(&view, NOW + 2 * H, 0).is_err());
+        assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
+        assert_eq!(swap.step, Step::Claiming, "the secret is out: never back to waiting for a lock");
+        assert!(swap.still_safe_to_send(NOW + 2 * H - 1, NOW + 9 * H));
+        assert!(!swap.still_safe_to_send(NOW + 2 * H, 0));
+        swap.step = Step::CheckEvmLock;
+        assert!(swap.claim_tx(&secret).is_err(), "a claim is built only while claiming");
+        swap.step = Step::Claiming;
         assert!(swap.claim_tx(&[4; 32]).unwrap_err().contains("does not open"));
         let claim = swap.claim_tx(&secret).unwrap();
         assert_eq!(claim.to, evm_htlc::HTLC_ADDRESS);
@@ -974,21 +1056,30 @@ mod tests {
         assert!(locked.tick_chain(NOW + 100, 0));
         assert_eq!(locked.step, Step::RefundingEvm);
 
-        // While claiming, time never turns the swap into a refund: the secret may be out.
+        // A broadcast claim is never turned back by Base's clock (the secret is out); from the
+        // Neptune refund time the driver takes the NPT back.
         let mut claiming = started(true);
         claiming.step = Step::Claiming;
-        claiming.claim_sent = true;
-        claiming.neptune_refund_ms = Some(NOW * 1000);
+        claiming.claim_broadcast("0xab".into());
+        claiming.neptune_refund_ms = Some((NOW + 5 * H) * 1000);
         claiming.evm_refund_after = Some(NOW + H);
         assert!(!claiming.tick(NOW + 10 * H));
         assert!(!claiming.tick_chain(NOW + 10 * H, NOW + 10 * H));
-        // Not sent yet and too late to reveal: back to waiting, then the NPT refund.
+        assert!(!claiming.leave_claiming_for_refund(NOW + 5 * H - 1));
+        assert!(claiming.leave_claiming_for_refund(NOW + 5 * H));
+        assert_eq!(claiming.step, Step::RefundingNpt);
+        assert!(!claiming.leave_claiming_for_refund(NOW + 6 * H), "only from claiming");
+        // Asked but not broadcast, and too late to reveal after an approval: back to waiting,
+        // then the NPT refund.
         let mut late = started(true);
         late.step = Step::Claiming;
+        late.claim_sent = true;
         late.evm_refund_after = Some(NOW + H);
         late.neptune_refund_ms = Some((NOW + 5 * H) * 1000);
         assert!(!late.tick(NOW + 1));
-        assert!(late.tick_chain(NOW - 10 * H, NOW + 1), "a lagging chain clock never makes a late reveal look early");
+        let edge = NOW + H - Chain::Base.claim_margin_secs() - APPROVAL_SECS;
+        assert!(!late.tick_chain(0, edge));
+        assert!(late.tick_chain(NOW - 10 * H, edge + 1), "a lagging chain clock never makes a late reveal look early");
         assert_eq!(late.step, Step::CheckEvmLock);
         assert!(late.tick(NOW + 5 * H));
         assert_eq!(late.step, Step::RefundingNpt);

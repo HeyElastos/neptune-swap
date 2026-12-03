@@ -496,7 +496,12 @@ async fn step(
         Step::Claiming => {
             let ns = namespace(swap)?;
             let id = swap.evm_id().ok_or("no Base lock")?;
-            let view = evm_leg::lock_view(ns, &id, token).await?;
+            let view = match evm_leg::lock_view(ns, &id, token).await {
+                Ok(view) => view,
+                // The endpoint never holds the NPT refund back.
+                Err(_) if swap.leave_claiming_for_refund(now) => return Ok(()),
+                Err(e) => return Err(e),
+            };
             if view.spent {
                 // Spent by a claim (a Claimed log under this hash lock) or by the solver's refund.
                 let hash_lock = swap.hash_lock().ok_or("no hash lock")?;
@@ -511,7 +516,7 @@ async fn step(
                         swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
                     }
                 } else if swap.claim_sent && !evm_leg::refunded(ns, &id, swap.evm_from_block(), token).await? {
-                    // Our claim went out and the lock is spent, but no log yet: the logs lag.
+                    // Our claim may have gone out and the lock is spent, but no log yet: the logs lag.
                     return Err("Claimed on Base; waiting for the chain's logs.".into());
                 } else {
                     // Refunded by the solver: wait for the NPT refund at its timeout.
@@ -520,20 +525,41 @@ async fn step(
                 }
                 return Ok(());
             }
+            if swap.leave_claiming_for_refund(now) {
+                return Ok(());
+            }
+            // A claim already out: give it time to be mined before asking again.
+            if let Some(hash) = swap.claim_hash.clone().filter(|h| evm_htlc::parse_word(h).is_some()) {
+                if evm_leg::wait_mined(ns, &hash, &format!("Claim {}", swap.want_label()), token, &waiting).await.is_ok() {
+                    swap.line = "Claimed on Base; waiting for confirmations.".into();
+                    return Ok(());
+                }
+            }
             let account = account_for(state, swap)?;
             let secret = provider("htlc_secret", network, json!({ "swap_id": swap.swap_id() }), token).await?;
             let secret = secret["secret"].as_str().and_then(evm_htlc::parse_word).ok_or("the provider has no secret")?;
             let tx = swap.claim_tx(&secret)?;
-            // Re-checked right before the secret leaves (nothing slow after this); kept as sent
-            // before it is sent.
-            if !swap.claim_sent {
-                let view = evm_leg::lock_view(ns, &id, token).await?;
-                // Too late to reveal? The later of Base's clock and the computer's.
-                let chain_time = evm_leg::chain_time(ns, token).await?;
-                swap.ready_to_reveal(&view, chain_time.max(runtime::now_secs()))?;
-                save(token, network, swap).await?;
-            }
-            evm_leg::send(ns, &account, &tx, token, &waiting).await?;
+            // Checked right before each request, with Base's clock and the computer's; kept as
+            // asked before it is asked. The claim names its gas, so its calldata (the secret)
+            // reaches no endpoint until it is approved and judged safe again.
+            let chain_time = evm_leg::chain_time(ns, token).await?;
+            swap.ready_to_reveal(&view, chain_time, runtime::now_secs())?;
+            save(token, network, swap).await?;
+            let judge = swap.clone();
+            let still_safe = move |chain_now: u64| judge.still_safe_to_send(chain_now, runtime::now_secs());
+            let hash = match evm_leg::broadcast(ns, &account, &tx, token, &waiting, Some(&still_safe)).await {
+                Ok(hash) => hash,
+                Err(evm_leg::SendError::NotSent(e)) => return Err(e),
+                Err(evm_leg::SendError::Unknown(e)) => {
+                    // It may be out: the secret counts as revealed.
+                    swap.claim_broadcast(String::new());
+                    save(token, network, swap).await?;
+                    return Err(e);
+                }
+            };
+            swap.claim_broadcast(hash.clone());
+            save(token, network, swap).await?;
+            evm_leg::wait_mined(ns, &hash, &tx.what, token, &waiting).await?;
             // Counted done once the claim is deep enough (the spent path above).
             swap.line = "Claimed on Base; waiting for confirmations.".into();
         }
@@ -666,6 +692,11 @@ async fn step(
                 }
             }
             let spent = provider("htlc_spent", network, json!({ "swap_id": swap.swap_id() }), token).await?;
+            if spent["spent"] == true && spent["by_claim"] == true {
+                // The trader claimed the NPT with the secret: our claim on Base went out. Its
+                // Claimed log (or its receipt, while the logs lag) says whether it landed.
+                return claimed_after_all(swap, token, &spent).await;
+            }
             if spent["spent"] == true {
                 let depth = spent["depth"].as_u64().unwrap_or(0);
                 if depth >= NPT_SETTLED_DEPTH {
@@ -689,6 +720,39 @@ async fn step(
             }
         }
         Step::Done | Step::Failed => {}
+    }
+    Ok(())
+}
+
+/// Gives NPT, and the trader claimed the NPT: the swap is complete if our claim on Base
+/// landed, and lost if it did not.
+async fn claimed_after_all(swap: &mut Swap, token: &str, spent: &Value) -> Result<(), String> {
+    let lost = "The trader claimed your NPT and your claim on Base did not land.";
+    let (Ok(ns), Some(id)) = (namespace(swap), swap.evm_id()) else {
+        swap.fail(lost);
+        return Ok(());
+    };
+    if let Some(at) = evm_leg::claimed_block(ns, &id, swap.evm_from_block(), token).await? {
+        let depth = evm_leg::latest_block(ns, token).await?.saturating_sub(at) + 1;
+        let needed = swap.intent().other_chain().confirmations();
+        if depth >= needed {
+            swap.finish(format!("Swap complete: {} is in your Wallet account.", swap.want_label()));
+        } else {
+            swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
+        }
+        return Ok(());
+    }
+    let hash = swap.claim_hash.clone().filter(|h| evm_htlc::parse_word(h).is_some());
+    let landed = match &hash {
+        Some(hash) => evm_leg::receipt(ns, hash, token).await,
+        None => None,
+    };
+    if landed == Some(true) {
+        return Err("Claimed on Base; waiting for the chain's logs.".into());
+    }
+    // Settled on Neptune and still no claim of ours on Base.
+    if spent["depth"].as_u64().unwrap_or(0) >= NPT_SETTLED_DEPTH {
+        swap.fail(lost);
     }
     Ok(())
 }
