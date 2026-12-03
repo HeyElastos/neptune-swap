@@ -102,8 +102,14 @@ shorter one, and the NPT giver reveals the secret by claiming it.
   nonce, a quarter more gas price), so a claim stuck at too low a price never holds it back.
   Every solver transaction refuses a gas price above a cap (`EVM_MAX_GAS_PRICE_WEI`, 100
   gwei by default). Its EVM lock is sent again only after ten minutes, likewise replacing.
-- A claim asked for in Wallet counts as revealed until Wallet says it was declined: a page
-  closed right after the approval keeps claiming on its next start.
+  Once a block has used the earlier nonce, the next one is signed with a fresh nonce.
+  **Open:** the solver's Base refunds and a token's approval and lock are sent again with a
+  fresh nonce rather than replaced, so one stuck at a low price holds later ones back; a claim
+  whose price reached the cap is not raised further.
+- Wallet's approval signs a claim; the page then sends it. The claim counts as revealed from
+  the moment the page asks for it to be sent, which is kept before it is asked: a page closed
+  then keeps claiming on its next start. A claim only approved, never sent, is judged again in
+  full (margin, both sources, depth) before it is asked for again.
 - A Neptune claim pays more as its deadline nears (0.05 NPT, up to 0.5 in its last half hour).
 - **Open:** a fee-bump policy for Base claims through Wallet, and a Neptune fee that follows
   the network.
@@ -239,8 +245,9 @@ read back yet. The solver reads its own node.
 **Restore.** A swap lock found on the chain after the swap file was lost is finished from the
 chain alone. A lock this wallet received counts as settled only once this wallet's own Base
 lock under the same hash lock was looked for (with a Wallet account connected, from before
-the swap began) and is settled or not there; a different account than the swap's is not
-searched. Records sealed to a note key count only for this wallet's own claim keys.
+the swap began, at least the last three days) and is settled or not there. Only the account
+connected is searched; when none is found the ending names that account, so a lock made from
+another account can be looked for by connecting it. Records sealed to a note key count only for this wallet's own claim keys.
 
 Open from the review of December 2026: the signed claim sent through the second source as
 well; a party that composes a Neptune block can still make a

@@ -97,6 +97,15 @@ pub const NPT_MAX_FEE: &str = "0.5";
 /// Blocks below the tip a lock is searched from: a block replaced after it was sent may put
 /// it lower.
 pub const NPT_SEARCH_BACK: u64 = 20;
+/// The Base block a swap's logs are searched from after its records were lost, from the NPT
+/// lock's refund time: the swap began at most the longest lock before it (a day more, to be
+/// sure), and never searched less than the last three days, whatever refund time a lock
+/// names. Base makes a block every two seconds.
+pub fn base_search_from(latest_block: u64, chain_now_secs: u64, npt_refund_secs: u64) -> u64 {
+    let began = npt_refund_secs.saturating_sub(MAX_LOCK_SECS + 86_400).min(chain_now_secs.saturating_sub(3 * 86_400));
+    latest_block.saturating_sub(chain_now_secs.saturating_sub(began) / 2).max(1)
+}
+
 /// Neptune blocks under a claim or refund before it counts as done.
 pub const NPT_SETTLED_DEPTH: u64 = 3;
 /// A party's own NPT lock that its node never saw on chain counts as never landed once that

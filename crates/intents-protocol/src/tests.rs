@@ -416,3 +416,15 @@ fn one_body_has_one_byte_form_and_a_long_signer_is_refused_early() {
     assert!(err.to_string().contains("one canonical form"), "{err}");
     assert!(DidKey::parse(&format!("did:key:z{}", "1".repeat(5000))).is_err());
 }
+
+#[test]
+fn a_lost_swap_is_searched_from_before_it_began() {
+    let (latest, now) = (10_000_000, 2_000_000_000);
+    // A lock that refunded ten days ago: from the longest lock and a day before that.
+    let refund = now - 10 * 86_400;
+    assert_eq!(base_search_from(latest, now, refund), latest - (now - (refund - MAX_LOCK_SECS - 86_400)) / 2);
+    // A lock naming a refund far ahead: still the last three days at least.
+    assert_eq!(base_search_from(latest, now, now + 400 * 86_400), latest - 3 * 86_400 / 2);
+    assert_eq!(base_search_from(5, now, 0), 1);
+}
+

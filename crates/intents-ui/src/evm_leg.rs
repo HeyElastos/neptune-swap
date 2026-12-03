@@ -353,6 +353,14 @@ pub async fn lock_by_hash(namespace: &str, sender: &Address, hash_lock: &Word, f
 /// before the broadcast: a claim approved late must not go out (its calldata is the secret).
 /// No clock, or a no, and nothing is broadcast.
 pub async fn broadcast(namespace: &str, account: &Account, tx: &Tx, token: &str, waiting: &dyn Fn(String), still_safe: Option<&dyn Fn(u64) -> bool>) -> Result<String, SendError> {
+    let request_id = approve(namespace, account, tx, token, waiting, still_safe).await.map_err(SendError::NotSent)?;
+    send_approved(&request_id, &tx.what, token, waiting).await.map_err(SendError::Unknown)
+}
+
+/// Asks Wallet to approve `tx` and waits for the answer; nothing is sent yet (Wallet signs,
+/// the page sends with [`send_approved`]). With `still_safe`, Base's clock is read again after
+/// the approval. Returns the approval's request id.
+pub async fn approve(namespace: &str, account: &Account, tx: &Tx, token: &str, waiting: &dyn Fn(String), still_safe: Option<&dyn Fn(u64) -> bool>) -> Result<String, String> {
     let (page_url, origin) = runtime::page_and_origin();
     let from = hex(&account.address);
     let mut call = json!({ "from": from, "to": hex(&tx.to), "value": format!("0x{:x}", tx.value), "data": hex(&tx.data) });
@@ -371,23 +379,29 @@ pub async fn broadcast(namespace: &str, account: &Account, tx: &Tx, token: &str,
     waiting(format!("{}: approve it in the Wallet app…", tx.what));
     let asked = runtime::gateway("POST", &format!("{BRIDGE}/request-transaction"), Some(&body), token)
         .await
-        .map_err(|e| SendError::NotSent(format!("elastOS Wallet: {}", e.message)))?;
+        .map_err(|e| format!("elastOS Wallet: {}", e.message))?;
     let request_id = asked["approval_request"]["request_id"].as_str().unwrap_or_default().to_string();
     if request_id.is_empty() {
-        return Err(SendError::NotSent("elastOS Wallet did not open an approval.".into()));
+        return Err("elastOS Wallet did not open an approval.".into());
     }
-    wait_approval(&request_id, token).await.map_err(SendError::NotSent)?;
+    wait_approval(&request_id, token).await?;
     if let Some(still_safe) = still_safe {
-        let chain_now = chain_time(namespace, token).await.map_err(SendError::NotSent)?;
+        let chain_now = chain_time(namespace, token).await?;
         if !still_safe(chain_now) {
-            return Err(SendError::NotSent(format!("{}: approved too late to send safely; not sent.", tx.what)));
+            return Err(format!("{}: approved too late to send safely; not sent.", tx.what));
         }
     }
-    waiting(format!("{}: sending…", tx.what));
+    Ok(request_id)
+}
+
+/// Sends a transaction Wallet approved. From the moment this is asked the transaction may be
+/// out, whatever the answer; returns its hash.
+pub async fn send_approved(request_id: &str, what: &str, token: &str, waiting: &dyn Fn(String)) -> Result<String, String> {
+    waiting(format!("{what}: sending…"));
     let sent = runtime::gateway("POST", &format!("{BRIDGE}/broadcast-transaction"), Some(&json!({ "request_id": request_id })), token)
         .await
-        .map_err(|e| SendError::Unknown(format!("elastOS Wallet: {}", e.message)))?;
-    sent["transaction_hash"].as_str().filter(|h| parse_word(h).is_some()).map(str::to_string).ok_or(SendError::Unknown("elastOS Wallet sent no transaction hash.".into()))
+        .map_err(|e| format!("elastOS Wallet: {}", e.message))?;
+    sent["transaction_hash"].as_str().filter(|h| parse_word(h).is_some()).map(str::to_string).ok_or("elastOS Wallet sent no transaction hash.".into())
 }
 
 /// A transaction's outcome on chain: None while it is not mined (or cannot be read), then

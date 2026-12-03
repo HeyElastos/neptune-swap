@@ -604,10 +604,11 @@ impl Wallets {
             JobState::Proving => json!({ "state": "proving" }),
             JobState::Failed { message, unsent } => {
                 // Known never to have reached the node: its coins are free again.
-                if let (true, Some(pending)) = (*unsent, &found.pending) {
-                    let mut wallet = self.load(network_id, network)?.context("no wallet")?;
-                    wallet.drop_pending(pending);
-                    self.save_state(network_id, &wallet)?;
+                if *unsent {
+                    if let Some(pending) = &found.pending {
+                        self.forget_pending(network_id, network, pending)?;
+                    }
+                    self.lock_never_sent(network_id, job)?;
                 }
                 json!({ "state": "failed", "message": message })
             }
@@ -625,6 +626,13 @@ impl Wallets {
                 reply
             }
         })
+    }
+
+    /// Forgets a pending payment known never to have reached the node: its coins are free.
+    pub(crate) fn forget_pending(&self, network_id: &str, network: Network, pending: &light_core::history::PendingSend) -> Result<()> {
+        let mut wallet = self.load(network_id, network)?.context("no wallet")?;
+        wallet.drop_pending(pending);
+        self.save_state(network_id, &wallet)
     }
 
     /// The address handed out for each kind.
@@ -736,7 +744,10 @@ fn submit_witness(
         .map_err(unsent)?;
     let rpc_transaction = light_core::neptune_rpc_api::model::wallet::transaction::RpcTransaction::try_from(transaction)
         .map_err(|e| unsent(anyhow::anyhow!(e)))?;
-    if !rpc::parse_submitted(&node.call(rpc::submit_transaction_request(rpc_transaction))?)? {
+    // A transport error may come after the node took it; any answer the node gave that is not
+    // "accepted" (a refusal comes back as an RPC error) means it is not there.
+    let reply = node.call(rpc::submit_transaction_request(rpc_transaction))?;
+    if !rpc::parse_submitted(&reply).map_err(unsent)? {
         return Err(anyhow::anyhow!("the node did not accept the transaction").context(Unsent));
     }
     Ok(())
@@ -744,7 +755,7 @@ fn submit_witness(
 
 /// Marks an error after which the transaction is known not to be at the node.
 #[derive(Debug)]
-struct Unsent;
+pub(crate) struct Unsent;
 
 impl std::fmt::Display for Unsent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1157,14 +1168,11 @@ mod tests {
             back[field] = value;
             assert!(wallets.swap_save("neptune-main", id, back).is_err(), "{field}");
         }
-        // A claim asked for and declined (never broadcast) may be undone; the lock of a sent
-        // Base lock, or of an NPT lock asked for, may not change.
+        // The lock of a sent Base lock, or of an NPT lock asked for, may not change.
         let other = "00112233445566778899aabbccddeef0";
         let asked = serde_json::json!({ "step": "claiming", "claim_sent": true, "asked_refund_ms": 5, "note": {"a": 1}, "lock_broadcast": true, "evm_id": "0x01", "evm_refund_after": 9, "neptune_refund_ms": 7 });
         wallets.swap_save("neptune-main", other, asked.clone()).unwrap();
-        let mut declined = asked.clone();
-        declined["claim_sent"] = false.into();
-        wallets.swap_save("neptune-main", other, declined.clone()).unwrap();
+        let declined = asked.clone();
         for (field, value) in [("asked_refund_ms", serde_json::json!(6)), ("note", serde_json::json!({"a": 2})), ("evm_id", "0x02".into()), ("evm_refund_after", 10.into()), ("neptune_refund_ms", 8.into())] {
             let mut moved = declined.clone();
             moved[field] = value;

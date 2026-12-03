@@ -283,7 +283,7 @@ impl Deal {
             .map(|mut deal| {
                 // A record of an earlier daemon that fixed its EVM refund time may have its lock
                 // out: it is watched by id, never sent from.
-                if deal.stage == Stage::AwaitNpt && deal.evm_refund_after != 0 && deal.evm_id.is_some() {
+                if deal.stage == Stage::AwaitNpt && deal.evm_refund_after != 0 {
                     deal.stage = Stage::LockingEvm;
                     deal.watch_only = true;
                 }
@@ -390,13 +390,7 @@ impl Deal {
         if self.evm_refund_after == 0 {
             self.evm_refund_after = other_refund_at(other, self.neptune_refund_ms / 1000, self.quote.body.other_lock_secs, c.evm.now()?)?;
         }
-        let refund_after = self.evm_refund_after;
-        let want = &self.intent.body.want;
-        let token = token_of(want.chain, &want.symbol)?;
-        let receiver = parse_address(&accept.body.claim_key).context("the user's EVM key")?;
-        let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
-        let amount = self.quote.body.want_amount.units();
-        let id = evm_htlc::lock_id(&c.wallet.address, &receiver, &token, amount, &hash_lock, refund_after);
+        let id = self.planned_evm_id(c)?;
         // Recorded and kept before anything goes out: from here the deal is driven by what the
         // chain shows of this one lock, and a restart resends the identical lock.
         if self.evm_from_block.is_none() {
@@ -412,7 +406,12 @@ impl Deal {
     /// absent before its refund time → sent (again; an error means "outcome unknown"); absent
     /// at its refund time → the deal ends. A watched record of an earlier daemon never sends.
     fn lock_evm(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
-        let id = self.evm_id.context("no EVM lock")?;
+        // A record of an earlier daemon with its refund time fixed and no id kept: the id
+        // follows from the fixed terms, and that lock is watched.
+        let id = match self.evm_id {
+            Some(id) => id,
+            None => *self.evm_id.insert(self.planned_evm_id(c)?),
+        };
         let accept = self.accept()?.clone();
         let chain_now = c.evm.now()?;
         if lock_view(c.evm, &id)?.sender == c.wallet.address {
@@ -463,6 +462,17 @@ impl Deal {
             Err(e) => format!("EVM lock sent, outcome unknown ({e:#}); watching for it"),
         };
         Ok(None)
+    }
+
+    /// The id of the solver's EVM lock, from its fixed terms (the refund time fixed first).
+    fn planned_evm_id(&self, c: &Chains) -> Result<Word> {
+        let accept = self.accept()?;
+        let want = &self.intent.body.want;
+        let token = token_of(want.chain, &want.symbol)?;
+        let receiver = parse_address(&accept.body.claim_key).context("the user's EVM key")?;
+        let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
+        ensure!(self.evm_refund_after != 0, "no EVM refund time fixed");
+        Ok(evm_htlc::lock_id(&c.wallet.address, &receiver, &token, self.quote.body.want_amount.units(), &hash_lock, self.evm_refund_after))
     }
 
     /// The solver gives NPT: the user's `evm_locked`. Only the swap contract counts.
@@ -1108,7 +1118,6 @@ mod tests {
             assert_eq!(sent, again, "{name}: {}", deal.line);
             if again && kept.is_some() {
                 // Sent again: the claim before it replaced, same nonce at a higher price.
-                assert!(!asked.lock().unwrap().iter().any(|m| m == "eth_getTransactionCount"), "{name}");
                 assert_eq!(deal.claim_nonce, Some((5, 126)), "{name}");
             }
             assert_eq!(deal.stage, Stage::ClaimEvm, "{name}: the deal keeps its claim");
@@ -1120,6 +1129,28 @@ mod tests {
             }
             std::fs::remove_dir_all(provider.data).unwrap();
         }
+
+        // A block used the earlier claim's nonce (another transaction of ours): signed anew
+        // with a fresh nonce at the asked price, never stuck on "nonce too low".
+        let (evm, _) = fake_evm(vec![
+            ("eth_getLogs", json!([])),
+            ("eth_blockNumber", json!("0x20")),
+            ("eth_call", lock_answer(refund_after)),
+            ("eth_getBlockByNumber", json!({ "timestamp": format!("0x{now:x}") })),
+            ("eth_getTransactionCount", json!("0x9")),
+            ("eth_gasPrice", json!("0x1")),
+            ("eth_estimateGas", json!("0x5208")),
+            ("eth_chainId", json!("0x2105")),
+            ("eth_sendRawTransaction", json!(format!("0x{}", "ab".repeat(32)))),
+        ]);
+        let provider = fake_provider("resend-fresh-nonce", "{}", "{}");
+        let mut deal = a_deal();
+        std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
+        (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_from_block) = (Stage::ClaimEvm, Some("aa".repeat(8)), 4_000_000_000_000, Some(1));
+        (deal.claim_sent, deal.claim_tx, deal.claim_nonce) = (true, Some((format!("0x{}", "cd".repeat(32)), now - CLAIM_RESEND_SECS - 1)), Some((5, 100)));
+        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+        assert_eq!(deal.claim_nonce, Some((9, 1)));
+        std::fs::remove_dir_all(provider.data).unwrap();
 
         // Once our claim is out, no lock notice can name another lock.
         let mut deal = a_deal();

@@ -147,12 +147,20 @@ impl Node {
 
     /// As [`Self::sign`]; with `earlier` (the nonce and gas price of a transaction sent before
     /// and not mined) it replaces that one: the same nonce at a gas price a quarter higher, so
-    /// a transaction stuck at too low a price never holds this one (or any later) back.
+    /// a transaction stuck at too low a price never holds this one (or any later) back. Once a
+    /// block has used that nonce, it is signed anew with a fresh one.
     pub fn sign_replacing(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>, earlier: Option<(u64, u128)>) -> Result<Signed> {
         let from = hex(&wallet.address);
+        let count = |block: &str| -> Result<u64> { u64::try_from(quantity(&self.call("eth_getTransactionCount", json!([from, block]))?)?).context("a nonce out of range") };
+        // The earlier transaction's nonce only while no block has used it: once one has (by
+        // another of this wallet's transactions, or a version of this one), a fresh nonce.
+        let earlier = match earlier {
+            Some((nonce, price)) if count("latest")? <= nonce => Some((nonce, price)),
+            _ => None,
+        };
         let nonce = match earlier {
             Some((nonce, _)) => nonce,
-            None => u64::try_from(quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)?).context("a nonce out of range")?,
+            None => count("pending")?,
         };
         let asked = quantity(&self.call("eth_gasPrice", json!([]))?)?;
         let cap = max_gas_price();

@@ -37,6 +37,9 @@ pub struct Recovered {
     /// Wallet account connected.
     #[serde(default)]
     pub evm_searched: bool,
+    /// The Wallet account it was searched in.
+    #[serde(default)]
+    pub evm_searched_in: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,7 +53,7 @@ pub enum Lock {
 
 /// The swaps a finished `htlc_restore` reply names.
 pub fn from_restore(reply: &Value) -> Vec<Recovered> {
-    let new = |id: String, lock: Lock| Recovered { id, lock, line: "Found on the chain; finishing it.".into(), done: false, job: None, asked_at: None, evm_lock: None, evm_settled: false, evm_searched: false };
+    let new = |id: String, lock: Lock| Recovered { id, lock, line: "Found on the chain; finishing it.".into(), done: false, job: None, asked_at: None, evm_lock: None, evm_settled: false, evm_searched: false, evm_searched_in: None };
     let own = reply["own"].as_array().into_iter().flatten().filter_map(|o| {
         let swap_id = o["swap_id"].as_str()?.to_string();
         let lock = Lock::Own {
@@ -165,9 +168,8 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
     let base = evm_leg::BASE;
     // From before the swap began: the NPT lock refunds at most the longest lock after it was
     // made, and Base makes a block about every two seconds (a day more, to be sure).
-    let began = (r.refund_after_ms() / 1000).saturating_sub(intents_protocol::MAX_LOCK_SECS + 86_400);
-    let back = chain_now.unwrap_or(runtime::now_secs()).saturating_sub(began) / 2;
-    let from_block = evm_leg::latest_block(base, token).await.map(|h| h.saturating_sub(back).max(1)).unwrap_or(1);
+    let now_secs = chain_now.unwrap_or(runtime::now_secs());
+    let from_block = evm_leg::latest_block(base, token).await.map(|h| intents_protocol::base_search_from(h, now_secs, r.refund_after_ms() / 1000)).unwrap_or(1);
 
     // This wallet's own Base lock under the same hash lock (it received NPT): claimed by the
     // trader, or taken back from its refund time.
@@ -175,6 +177,7 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
         if r.evm_lock.is_none() {
             r.evm_lock = evm_leg::lock_by_hash(base, &account.address, &hash_lock, from_block, token).await?.map(|(id, at)| (evm_htlc::hex(&id), at));
             r.evm_searched = true;
+            r.evm_searched_in = Some(evm_htlc::hex(&account.address));
         }
         if let (Some((id, refund_after)), false) = (r.evm_lock.clone(), r.evm_settled) {
             let id = parse_word(&id).ok_or("bad lock id")?;
@@ -199,8 +202,15 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
     let now = runtime::now_secs();
     match r.npt_next(&spent, now, secret.is_some()) {
         Next::Done(line) => {
-            r.line = line;
             r.done = r.settled(true);
+            // Only the account connected was searched: one in another account is named as not
+            // looked at.
+            r.line = match (&r.evm_lock, &r.evm_searched_in) {
+                (None, Some(account)) if r.done && matches!(r.lock, Lock::Received { .. }) => {
+                    format!("{line} No Base lock of this swap in Wallet account {account}; if you locked from another account, connect it and open this app again.")
+                }
+                _ => line,
+            };
         }
         Next::Wait(line) => r.line = line,
         Next::Ask => {

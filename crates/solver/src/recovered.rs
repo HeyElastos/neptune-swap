@@ -49,7 +49,8 @@ pub fn restore_step(neptune: &Provider) -> Result<Option<Vec<Recovered>>> {
     if status["wallet"] != true || status["swap_file"] != false {
         return Ok(Some(vec![]));
     }
-    let reply = neptune.call("htlc_restore", json!({}))?;
+    // The solver's locks for it are sealed to its one key: no per-swap note keys to try.
+    let reply = neptune.call("htlc_restore", json!({ "search_keys": 0 }))?;
     if reply["done"] != true {
         println!("no swap file: restoring this wallet's swap locks, block {} of {}", reply["at"], reply["tip"]);
         return Ok(None);
@@ -107,7 +108,7 @@ impl Recovered {
             }
             Lock::Received { note, claim_index, from_height } => {
                 let hash_lock = Self::hash_lock(&note)?;
-                let from = c.evm.block_number()?.saturating_sub(evm_htlc::LOG_PAGE * 45);
+                let from = intents_protocol::base_search_from(c.evm.block_number()?, c.evm.now()?, note["refund_after_ms"].as_u64().unwrap_or(0) / 1000);
                 // The solver's own EVM lock under this hash lock: the user's claim of it gives
                 // the secret; unclaimed, it is taken back from its refund time.
                 if self.evm_lock.is_none() {

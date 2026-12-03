@@ -500,8 +500,8 @@ impl Swap {
     /// Broadcast already (the secret is out): asked again only while it can still land, the
     /// lock unspent and Base's clock before its refund time; never after.
     pub fn ready_to_reveal(&mut self, view: &LockView, chain_now: u64, local_now: u64) -> Result<(), String> {
-        // Asked for before (it may be out, even with its hash lost): only "can it still land".
-        if self.claim_sent {
+        // Sent before (it may be out, even with its hash lost): only "can it still land".
+        if self.claim_hash.is_some() {
             return Self::may_claim_again(view, chain_now);
         }
         let neptune_refund = self.neptune_refund_ms.ok_or("no NPT lock")? / 1000;
@@ -537,15 +537,7 @@ impl Swap {
         }
     }
 
-    /// The first claim was declined or failed before anything was sent: the secret is still
-    /// private.
-    pub fn claim_not_sent(&mut self) {
-        if self.claim_hash.is_none() {
-            self.claim_sent = false;
-        }
-    }
-
-    /// The claim was broadcast (`hash` empty when the answer was lost): the secret is out.
+    /// The claim is being sent, or was (`hash` empty until its answer is in): the secret is out.
     pub fn claim_broadcast(&mut self, hash: String) {
         self.claim_sent = true;
         self.claim_hash = Some(hash);
@@ -709,7 +701,8 @@ impl Swap {
         use base64::Engine as _;
         // The accept too, while the NPT lock is made: the trader takes no lock notice for a
         // deal whose accept it never got.
-        let waiting = matches!(self.step, Step::Asked | Step::Accepted | Step::LockingNpt | Step::AwaitEvmLock | Step::AwaitNptLock | Step::AwaitSecret);
+        let making_lock = matches!(self.step, Step::Accepted | Step::LockingNpt) && !self.quote_expired(now);
+        let waiting = making_lock || matches!(self.step, Step::Asked | Step::AwaitEvmLock | Step::AwaitNptLock | Step::AwaitSecret);
         let (text, at) = self.last_sent.clone()?;
         if !waiting || now < at + every {
             return None;
@@ -816,7 +809,7 @@ impl Swap {
         match self.step {
             // Not broadcast, and too late to reveal safely after an approval: back to waiting
             // for the NPT refund.
-            Step::Claiming if !self.claim_sent && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late.saturating_add(APPROVAL_SECS))) => {
+            Step::Claiming if self.claim_hash.is_none() && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late.saturating_add(APPROVAL_SECS))) => {
                 self.step = Step::CheckEvmLock;
                 self.line = "Too late to claim on Base safely. Your NPT comes back after its timeout.".into();
             }
@@ -1028,17 +1021,21 @@ mod tests {
         assert!(swap.still_safe_to_send(true, edge + APPROVAL_SECS, 0));
         assert!(!swap.still_safe_to_send(true, edge + APPROVAL_SECS + 1, 0));
         assert!(!swap.still_safe_to_send(true, 0, edge + APPROVAL_SECS + 1));
-        // Asked, and the page closed before an answer: it may be out, so the swap keeps
-        // claiming (never back to waiting), even past the margin.
-        assert!(swap.ready_to_reveal(&view, edge + 60, edge + 60).is_ok());
-        assert!(!swap.tick_chain(edge + 60, edge + 60));
-        assert_eq!(swap.step, Step::Claiming);
-        // Declined in Wallet: nothing went out, so checked again in full before the next request.
-        swap.claim_not_sent();
+        // Asked in Wallet but never sent (declined, or the page closed while waiting): checked
+        // again in full, margin and all, before the next request; past the margin, back to
+        // waiting for the NPT refund.
         assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
         assert_eq!(swap.step, Step::CheckEvmLock);
         swap.step = Step::Claiming;
+        assert!(swap.tick_chain(edge + 1, edge + 1));
+        assert_eq!(swap.step, Step::CheckEvmLock);
+        swap.step = Step::Claiming;
         swap.ready_to_reveal(&view, edge, edge).unwrap();
+        // A send asked for, its answer lost: the secret counts as out.
+        swap.claim_broadcast(String::new());
+        assert!(swap.ready_to_reveal(&view, edge + 60, edge + 60).is_ok());
+        assert!(!swap.tick_chain(edge + 60, edge + 60));
+        assert_eq!(swap.step, Step::Claiming);
         // Broadcast: kept claiming while it can land, never once it cannot, nor on a spent lock.
         swap.claim_broadcast("0xab".into());
         assert!(swap.ready_to_reveal(&view, NOW + 2 * H - 1, NOW + 9 * H).is_ok());
@@ -1047,8 +1044,6 @@ mod tests {
         assert_eq!(swap.step, Step::Claiming, "the secret is out: never back to waiting for a lock");
         assert!(swap.still_safe_to_send(false, NOW + 2 * H - 1, NOW + 9 * H));
         assert!(!swap.still_safe_to_send(false, NOW + 2 * H, 0));
-        swap.claim_not_sent();
-        assert!(swap.claim_sent, "once broadcast, the secret counts as out for good");
         swap.step = Step::CheckEvmLock;
         assert!(swap.claim_tx(&secret).is_err(), "a claim is built only while claiming");
         swap.step = Step::Claiming;

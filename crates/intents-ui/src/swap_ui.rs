@@ -19,7 +19,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::evm_leg::{self, Account};
 use crate::recover::{self, Recovered};
-use crate::swap::{Expired, Step, Swap};
+use crate::swap::{Step, Swap};
 use crate::{intent, offers_ui, runtime, wallet_ui, AddressRow, AppWindow, StepRow};
 
 /// How often swaps look for news while they wait.
@@ -603,10 +603,9 @@ async fn step(
             if swap.quote_expired(now) {
                 // The provider says whether a lock went out; the clock alone never decides.
                 let status = provider("htlc_status", network, json!({ "swap_id": swap.swap_id() }), token).await.ok();
-                return match swap.accepted_after_expiry(status.as_ref(), now) {
-                    Expired::Wait => Err(swap.line.clone()),
-                    Expired::Fail | Expired::Refund => Ok(()),
-                };
+                // Waiting here is no trouble: the line says what it waits for.
+                let _ = swap.accepted_after_expiry(status.as_ref(), now);
+                return Ok(());
             }
             let npt = intent::ASSETS.iter().find(|a| a.symbol == "NPT").ok_or("no NPT")?;
             let text = offers_ui::to_text(swap.intent().give_amount.units(), npt);
@@ -680,30 +679,41 @@ async fn step(
             };
             if view.spent {
                 // Spent by a claim (a Claimed log under this hash lock) or by the solver's refund.
+                // Whatever cannot be read or does not agree yet, the NPT refund is never held
+                // back: from its time the swap takes its NPT back (and finds a claim of it
+                // there, if the trader claimed).
                 let hash_lock = swap.hash_lock().ok_or("no hash lock")?;
                 let ns2 = evm_leg::second(ns);
-                if secret_on_either(ns, &id, &hash_lock, swap.evm_from_block(), token).await?.is_some() {
-                    // Done once the claim is deep enough that no re-org can undo it, on both
-                    // sources.
-                    let at = evm_leg::claimed_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("Reading the claim's block; trying again.")?;
-                    let at2 = evm_leg::claimed_block(&ns2, &id, swap.evm_from_block(), token).await?.ok_or("The second Base source does not show the claim yet.")?;
-                    let latest = evm_leg::latest_block(ns, token).await?.min(evm_leg::latest_block(&ns2, token).await?);
-                    let depth = latest.saturating_sub(at.max(at2)) + 1;
-                    let needed = swap.intent().other_chain().confirmations();
-                    if depth >= needed {
-                        swap.finish(format!("Swap complete: {} is in your Wallet account.", swap.want_label()));
+                let outcome: Result<(), String> = async {
+                    if secret_on_either(ns, &id, &hash_lock, swap.evm_from_block(), token).await?.is_some() {
+                        // Done once the claim is deep enough that no re-org can undo it, on both
+                        // sources.
+                        let at = evm_leg::claimed_block(ns, &id, swap.evm_from_block(), token).await?.ok_or("Reading the claim's block; trying again.")?;
+                        let at2 = evm_leg::claimed_block(&ns2, &id, swap.evm_from_block(), token).await?.ok_or("The second Base source does not show the claim yet.")?;
+                        let latest = evm_leg::latest_block(ns, token).await?.min(evm_leg::latest_block(&ns2, token).await?);
+                        let depth = latest.saturating_sub(at.max(at2)) + 1;
+                        let needed = swap.intent().other_chain().confirmations();
+                        if depth >= needed {
+                            swap.finish(format!("Swap complete: {} is in your Wallet account.", swap.want_label()));
+                        } else {
+                            swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
+                        }
+                        Ok(())
+                    } else if evm_leg::refunded(ns, &id, swap.evm_from_block(), token).await? && evm_leg::refunded(&ns2, &id, swap.evm_from_block(), token).await? {
+                        // Refunded by the solver, on both sources: wait for the NPT refund at its timeout.
+                        swap.step = Step::CheckEvmLock;
+                        swap.line = "The trader took its Base lock back. Your NPT comes back after its timeout.".into();
+                        Ok(())
                     } else {
-                        swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
+                        // Spent, but no log says how yet (the logs lag, or the sources disagree).
+                        Err("The Base lock is spent; waiting for the chain's logs.".into())
                     }
-                } else if evm_leg::refunded(ns, &id, swap.evm_from_block(), token).await? && evm_leg::refunded(&ns2, &id, swap.evm_from_block(), token).await? {
-                    // Refunded by the solver, on both sources: wait for the NPT refund at its timeout.
-                    swap.step = Step::CheckEvmLock;
-                    swap.line = "The trader took its Base lock back. Your NPT comes back after its timeout.".into();
-                } else if !swap.leave_claiming_for_refund(now) {
-                    // Spent, but no log says how yet (the logs lag, or the sources disagree).
-                    return Err("The Base lock is spent; waiting for the chain's logs.".into());
                 }
-                return Ok(());
+                .await;
+                return match outcome {
+                    Err(_) if swap.step == Step::Claiming && swap.leave_claiming_for_refund(now) => Ok(()),
+                    other => other,
+                };
             }
             if swap.leave_claiming_for_refund(now) {
                 return Ok(());
@@ -723,11 +733,13 @@ async fn step(
             // asked before it is asked. The claim names its gas, so its calldata (the secret)
             // reaches no endpoint until it is approved and judged safe again.
             let ns2 = evm_leg::second(ns);
-            let first = !swap.claim_sent;
+            // The first: nothing of it was ever sent. Once a send was asked (even with its
+            // answer lost) the secret counts as out.
+            let first = swap.claim_hash.is_none();
             let chain_time = if first {
-                // The first: both sources must show the same unspent lock, deep enough, read on
-                // this very pass, and "too late" takes the later of their clocks. No first claim
-                // is asked for without the second source.
+                // Both sources must show the same unspent lock, deep enough, read on this very
+                // pass, and "too late" takes the later of their clocks. No first claim is
+                // asked for without the second source.
                 if evm_leg::lock_view(&ns2, &id, token).await? != view {
                     return Err("The two Base sources disagree about the trader's lock; not claiming yet.".into());
                 }
@@ -740,31 +752,22 @@ async fn step(
                 }
                 evm_leg::chain_time(ns, token).await?.max(evm_leg::chain_time(&ns2, token).await?)
             } else {
-                // Asked again once the secret may be out: never held back by the second source.
-                match evm_leg::chain_time(ns, token).await {
-                    Ok(t) => t.max(evm_leg::chain_time(&ns2, token).await.unwrap_or(0)),
-                    Err(e) => return Err(e),
-                }
+                // Asked again once the secret may be out: on the first source's clock alone,
+                // never held back by the second.
+                evm_leg::chain_time(ns, token).await?
             };
             swap.ready_to_reveal(&view, chain_time, runtime::now_secs())?;
             save(token, network, swap).await?;
             let judge = swap.clone();
             let still_safe = move |chain_now: u64| judge.still_safe_to_send(first, chain_now, runtime::now_secs());
-            let hash = match evm_leg::broadcast(ns, &account, &tx, token, &waiting, Some(&still_safe)).await {
-                Ok(hash) => hash,
-                Err(evm_leg::SendError::NotSent(e)) => {
-                    // Declined, or judged too late: nothing went out.
-                    swap.claim_not_sent();
-                    save(token, network, swap).await?;
-                    return Err(e);
-                }
-                Err(evm_leg::SendError::Unknown(e)) => {
-                    // It may be out: the secret counts as revealed.
-                    swap.claim_broadcast(String::new());
-                    save(token, network, swap).await?;
-                    return Err(e);
-                }
-            };
+            // Approved first (declined or too late: nothing went out); then marked as out and
+            // kept, and only then sent.
+            let request_id = evm_leg::approve(ns, &account, &tx, token, &waiting, Some(&still_safe)).await?;
+            if first {
+                swap.claim_broadcast(String::new());
+                save(token, network, swap).await?;
+            }
+            let hash = evm_leg::send_approved(&request_id, &tx.what, token, &waiting).await?;
             swap.claim_broadcast(hash.clone());
             save(token, network, swap).await?;
             evm_leg::wait_mined(ns, &hash, &tx.what, token, &waiting).await?;
