@@ -31,6 +31,8 @@ use crate::neptune::{npt_text, Provider};
 const QUOTE_SECS: u64 = 300;
 /// Time quoted on top of the least EVM lock time for the user's Wallet approval.
 const APPROVAL_SLACK_SECS: u64 = 30 * 60;
+/// How long our EVM claim is given to land before it is sent again.
+const CLAIM_RESEND_SECS: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,9 +93,12 @@ pub struct Deal {
     /// A record of an earlier daemon that may have sent its EVM lock: watched, never sent from.
     #[serde(default)]
     watch_only: bool,
-    /// The solver gives NPT: its claim on the EVM chain went out, so the secret is public;
-    /// from here it keeps claiming and never takes its NPT back.
+    /// The solver gives NPT: its claim on the EVM chain is under way, so the secret counts as
+    /// public; from here a refund first looks for our claim.
     claim_sent: bool,
+    /// That claim as signed: its hash and when it was sent. Kept before it is sent.
+    #[serde(default)]
+    claim_tx: Option<(String, u64)>,
     pub line: String,
 }
 
@@ -182,6 +187,7 @@ impl Deal {
             height_at_quote: c.neptune.node_height().ok(),
             watch_only: false,
             claim_sent: false,
+            claim_tx: None,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -405,6 +411,8 @@ impl Deal {
     /// The solver gives NPT: the user's `evm_locked`. Only the swap contract counts.
     pub fn on_evm_locked(&mut self, locked: Decoded<EvmLocked>) -> Result<()> {
         ensure!(self.stage == Stage::AwaitEvm, "not waiting for an EVM lock");
+        // Once our claim is out, the lock it claims is the deal's for good.
+        ensure!(!self.claim_sent, "our claim went out; the lock is kept");
         locked.body.answers(&locked.signer, self.accept()?, &self.quote)?;
         ensure!(parse_address(&locked.body.contract) == Some(HTLC_ADDRESS), "not the swap contract");
         self.evm_id = Some(parse_word(&locked.body.id).context("lock id")?);
@@ -570,16 +578,36 @@ impl Deal {
                 self.line = "the user's EVM lock was refunded, not claimed; our NPT comes back at its refund time".into();
                 return Ok(());
             }
-            // Not landed: sent again only while it is still safe to reveal.
-            match self.reveal_ok(c, view.refund_after)? {
-                Some(true) => {
-                    let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
-                    let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
-                    c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
-                    self.line = "our EVM claim did not land; sent again".into();
+            match self.claim_tx.clone() {
+                // Sent: given time to land, then sent again only while it can still land.
+                Some((hash, at)) => {
+                    match c.evm.receipt(&hash)? {
+                        Some(receipt) if receipt.ok => {
+                            self.line = "our EVM claim is mined; waiting for its log".into();
+                            return Ok(());
+                        }
+                        None if now_secs() < at + CLAIM_RESEND_SECS => {
+                            self.line = "EVM claim sent; waiting for it to land".into();
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                    if c.evm.now()? < view.refund_after {
+                        self.send_claim(c, &id)?;
+                        self.line = "our EVM claim did not land; sent again".into();
+                    } else {
+                        self.line = "our EVM claim did not land in time; our NPT comes back at its refund time".into();
+                    }
                 }
-                Some(false) => self.line = "our EVM claim did not land in time; our NPT comes back at its refund time".into(),
-                None => self.line = "the EVM endpoint is behind the clock; waiting".into(),
+                // Asked for but never signed: judged again as a first claim.
+                None => match self.reveal_ok(c, view.refund_after)? {
+                    Some(true) => {
+                        self.send_claim(c, &id)?;
+                        self.line = "EVM claim sent; waiting for it to land".into();
+                    }
+                    Some(false) => self.line = "too late to claim safely; our NPT comes back at its refund time".into(),
+                    None => self.line = "the EVM endpoint is behind the clock; waiting".into(),
+                },
             }
             return Ok(());
         }
@@ -626,13 +654,24 @@ impl Deal {
             }
             Some(true) => {}
         }
-        let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
-        let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
         self.claim_sent = true;
         // Kept before the secret goes out: from here a refund first looks for our claim.
         self.save(c)?;
-        c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(&id, &secret))?;
+        self.send_claim(c, &id)?;
         self.line = "EVM claim sent; waiting for it to land".into();
+        Ok(())
+    }
+
+    /// Signs our claim of lock `id`, keeps its hash, then sends it. (Gas is estimated on our
+    /// own node, which may see the secret first.)
+    fn send_claim(&mut self, c: &Chains, id: &Word) -> Result<()> {
+        let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
+        let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
+        let (raw, hash) = c.evm.sign(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(id, &secret))?;
+        self.claim_sent = true;
+        self.claim_tx = Some((hash, now_secs()));
+        self.save(c)?;
+        c.evm.send_raw(&raw)?;
         Ok(())
     }
 
@@ -748,6 +787,7 @@ mod tests {
             height_at_quote: None,
             watch_only: false,
             claim_sent: false,
+            claim_tx: None,
             line: "EVM locked".into(),
         }
     }
@@ -770,7 +810,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("provider");
         let ok = r#"{"status":"ok","data":{}}"#;
-        std::fs::write(&script, format!("#!/bin/sh\nread l\necho \"$l\" >> \"$NEPTUNE_PROVIDER_DATA/ops\"\ncase \"$l\" in *htlc_status*) echo '{{\"status\":\"ok\",\"data\":{status}}}';; *htlc_spent*) echo '{{\"status\":\"ok\",\"data\":{spent}}}';; *) echo '{ok}';; esac\n")).unwrap();
+        let secret = "77".repeat(32);
+        std::fs::write(&script, format!("#!/bin/sh\nread l\necho \"$l\" >> \"$NEPTUNE_PROVIDER_DATA/ops\"\ncase \"$l\" in *htlc_secret*) echo '{{\"status\":\"ok\",\"data\":{{\"secret\":\"{secret}\"}}}}';; *htlc_status*) echo '{{\"status\":\"ok\",\"data\":{status}}}';; *htlc_spent*) echo '{{\"status\":\"ok\",\"data\":{spent}}}';; *) echo '{ok}';; esac\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         Provider { binary: script, data: dir, network: "neptune-regtest".into(), config: String::new() }
     }
@@ -856,5 +897,105 @@ mod tests {
             assert!(!std::fs::read_to_string(provider.data.join("ops")).unwrap().contains("htlc_refund"), "{name}: no refund");
             std::fs::remove_dir_all(provider.data).unwrap();
         }
+    }
+
+    /// An EVM endpoint on this computer that answers each method as given and logs the
+    /// methods it is asked for.
+    fn fake_evm(answers: Vec<(&'static str, Value)>) -> (Node, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(at) = text.find("\r\n\r\n") {
+                        let length = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
+                        if text.len() >= at + 4 + length.unwrap_or(0) {
+                            break Some(text[at + 4..].to_string());
+                        }
+                    }
+                };
+                let Some(body) = body else { continue };
+                let call: Value = serde_json::from_str(&body).unwrap();
+                let method = call["method"].as_str().unwrap().to_string();
+                log.lock().unwrap().push(method.clone());
+                let result = answers.iter().find(|(m, _)| *m == method).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+                let reply = json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }).to_string();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        (Node::local(&url).unwrap(), asked)
+    }
+
+    /// `locks(id)` as the contract answers it: unspent, refunding at `refund_after`.
+    fn lock_answer(refund_after: u64) -> Value {
+        let mut ret = vec![0u8; 7 * 32];
+        ret[3 * 32 + 24..4 * 32].copy_from_slice(&refund_after.to_be_bytes());
+        json!(hex(&ret))
+    }
+
+    #[test]
+    fn our_evm_claim_is_sent_again_only_after_a_wait_and_only_before_the_refund_time() {
+        let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let now = now_secs();
+        let refund_after = now + 7_200;
+        // (name, claim kept, Base's clock, sent again)
+        let cases = [
+            ("just sent", Some(now), now, false),
+            ("sent a while ago", Some(now - CLAIM_RESEND_SECS - 1), now, true),
+            ("past the refund time", Some(now - CLAIM_RESEND_SECS - 1), refund_after, false),
+            ("asked, never signed, margin whole", None, now, true),
+            ("asked, never signed, margin gone", None, refund_after - 3_599, false),
+        ];
+        for (name, kept, chain_now, again) in cases {
+            let (evm, asked) = fake_evm(vec![
+                ("eth_getLogs", json!([])),
+                ("eth_blockNumber", json!("0x20")),
+                ("eth_call", lock_answer(refund_after)),
+                ("eth_getBlockByNumber", json!({ "timestamp": format!("0x{chain_now:x}") })),
+                ("eth_getTransactionCount", json!("0x0")),
+                ("eth_gasPrice", json!("0x1")),
+                ("eth_estimateGas", json!("0x5208")),
+                ("eth_chainId", json!("0x2105")),
+                ("eth_sendRawTransaction", json!(format!("0x{}", "ab".repeat(32)))),
+            ]);
+            let provider = fake_provider(&format!("resend-{}", name.replace(' ', "-")), "{}", "{}");
+            let mut deal = a_deal();
+            std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
+            (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_from_block) = (Stage::ClaimEvm, Some("aa".repeat(8)), 4_000_000_000_000, Some(1));
+            deal.claim_sent = true;
+            deal.claim_tx = kept.map(|at| (format!("0x{}", "cd".repeat(32)), at));
+            deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+            let sent = asked.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction");
+            assert_eq!(sent, again, "{name}: {}", deal.line);
+            assert_eq!(deal.stage, Stage::ClaimEvm, "{name}: the deal keeps its claim");
+            if again {
+                let (hash, at) = deal.claim_tx.clone().unwrap();
+                assert!(hash != format!("0x{}", "cd".repeat(32)) && at >= now, "{name}: the new claim is kept");
+                let ops = std::fs::read_to_string(provider.data.join("ops")).unwrap();
+                assert!(ops.contains("swap_save"), "{name}: kept before it was sent");
+            }
+            std::fs::remove_dir_all(provider.data).unwrap();
+        }
+
+        // Once our claim is out, no lock notice can name another lock.
+        let mut deal = a_deal();
+        (deal.stage, deal.claim_sent) = (Stage::AwaitEvm, true);
+        let notice = EvmLocked { v: PROTOCOL_VERSION, deal: "00".repeat(32), contract: hex(&HTLC_ADDRESS)[2..].to_string(), id: "01".repeat(32) };
+        let signer = deal.intent.signer;
+        assert!(deal.on_evm_locked(Decoded { body: notice, signer, digest: String::new() }).unwrap_err().to_string().contains("kept"));
+        assert_eq!(deal.evm_id, Some([9; 32]));
     }
 }

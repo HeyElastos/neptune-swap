@@ -129,21 +129,43 @@ impl Node {
     /// Signs and hands a call to the node; returns its hash as soon as the node has it, without
     /// waiting for a block (whoever needs it to land watches the chain).
     pub fn broadcast(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<String> {
+        let (raw, _) = self.sign(wallet, to, value, data)?;
+        self.send_raw(&raw)
+    }
+
+    /// Signs a call for this node's chain: the raw transaction and its hash, known before it
+    /// is sent (so a caller can keep it first).
+    pub fn sign(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<(Vec<u8>, String)> {
         let from = hex(&wallet.address);
         let nonce = quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)? as u64;
         let gas_price = quantity(&self.call("eth_gasPrice", json!([]))?)?;
         let estimate = json!([{ "from": from, "to": hex(to), "value": format!("0x{value:x}"), "data": hex(&data) }]);
         let gas = quantity(&self.call("eth_estimateGas", estimate)?)? as u64;
         let raw = wallet.sign_legacy(&Legacy { nonce, gas_price, gas: gas + gas / 5, to: *to, value, data, chain_id: self.chain_id()? })?;
-        let hash = self.call("eth_sendRawTransaction", json!([hex(&raw)]))?;
+        let hash = hex(&evm_htlc::keccak(&raw));
+        Ok((raw, hash))
+    }
+
+    /// Hands a signed transaction to the node; returns the hash the node gives.
+    pub fn send_raw(&self, raw: &[u8]) -> Result<String> {
+        let hash = self.call("eth_sendRawTransaction", json!([hex(raw)]))?;
         Ok(hash.as_str().context("no transaction hash")?.to_string())
+    }
+
+    /// A transaction's receipt, None while it is not mined.
+    pub fn receipt(&self, hash: &str) -> Result<Option<Receipt>> {
+        let r = self.call("eth_getTransactionReceipt", json!([hash]))?;
+        if r.is_null() {
+            Ok(None)
+        } else {
+            Receipt::from_json(hash, &r).map(Some)
+        }
     }
 
     pub fn wait_receipt(&self, hash: &str) -> Result<Receipt> {
         for _ in 0..120 {
-            let r = self.call("eth_getTransactionReceipt", json!([hash]))?;
-            if !r.is_null() {
-                return Receipt::from_json(hash, &r);
+            if let Some(receipt) = self.receipt(hash)? {
+                return Ok(receipt);
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
