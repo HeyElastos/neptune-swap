@@ -1,3 +1,183 @@
+diff --git a/capsules/chain-provider/src/main.rs b/capsules/chain-provider/src/main.rs
+index 1edae0f1..fafbc50e 100644
+--- a/capsules/chain-provider/src/main.rs
++++ b/capsules/chain-provider/src/main.rs
+@@ -242,7 +242,15 @@ impl ChainProvider {
+                 to,
+                 value,
+                 data,
+-            } => self.prepare_transaction(&network, &from, &to, &value, data.as_deref()),
++                gas_limit,
++            } => self.prepare_transaction(
++                &network,
++                &from,
++                &to,
++                &value,
++                data.as_deref(),
++                gas_limit.as_deref(),
++            ),
+             Request::BroadcastTransaction {
+                 network,
+                 signed_transaction,
+@@ -2627,6 +2635,7 @@ impl ChainProvider {
+         to: &str,
+         value: &str,
+         data: Option<&str>,
++        gas_limit: Option<&str>,
+     ) -> Response {
+         let network = match self.evm_network(network_id) {
+             Ok(network) => network,
+@@ -2648,6 +2657,11 @@ impl ChainProvider {
+         if data.len() > 256 * 1024 {
+             return Response::error("invalid_data", "transaction data is too large");
+         }
++        if let Some(gas_limit) = gas_limit {
++            if let Err(err) = validate_app_gas_limit(gas_limit) {
++                return Response::error("invalid_gas_limit", &err);
++            }
++        }
+         let Some(chain_id) = network.chain_id else {
+             return Response::error("invalid_network", "EVM network missing chain_id");
+         };
+@@ -2666,16 +2680,19 @@ impl ChainProvider {
+             },
+             Err(response) => return response,
+         };
+-        let gas_limit = match self.evm_rpc(
+-            network,
+-            "eth_estimateGas",
+-            json!([{ "from": from, "to": to, "value": value, "data": data }]),
+-        ) {
+-            Ok(value) => match validated_rpc_quantity(&value, "gas limit") {
+-                Ok(value) => value,
+-                Err(err) => return Response::error("upstream_invalid_gas_limit", &err),
++        let gas_limit = match gas_limit {
++            Some(gas_limit) => gas_limit.to_ascii_lowercase(),
++            None => match self.evm_rpc(
++                network,
++                "eth_estimateGas",
++                json!([{ "from": from, "to": to, "value": value, "data": data }]),
++            ) {
++                Ok(value) => match validated_rpc_quantity(&value, "gas limit") {
++                    Ok(value) => value,
++                    Err(err) => return Response::error("upstream_invalid_gas_limit", &err),
++                },
++                Err(response) => return response,
+             },
+-            Err(response) => return response,
+         };
+         Response::ok(json!({
+             "schema": "elastos.chain.unsigned_transaction_intent/v1",
+diff --git a/capsules/chain-provider/src/protocol.rs b/capsules/chain-provider/src/protocol.rs
+index 9fdb61b5..e76fcb4d 100644
+--- a/capsules/chain-provider/src/protocol.rs
++++ b/capsules/chain-provider/src/protocol.rs
+@@ -314,6 +314,10 @@ pub(super) enum Request {
+         value: String,
+         #[serde(default)]
+         data: Option<String>,
++        /// A gas limit chosen by the app. When given, the transaction is not
++        /// estimated, so its data reaches no endpoint before it is approved.
++        #[serde(default)]
++        gas_limit: Option<String>,
+     },
+     BroadcastTransaction {
+         network: String,
+diff --git a/capsules/chain-provider/src/tests.rs b/capsules/chain-provider/src/tests.rs
+index b88d5c2c..eacf4f8a 100644
+--- a/capsules/chain-provider/src/tests.rs
++++ b/capsules/chain-provider/src/tests.rs
+@@ -1635,6 +1635,7 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
+         to: "0x0000000000000000000000000000000000000002".to_string(),
+         value: "0x0".to_string(),
+         data: Some("0x1234".to_string()),
++        gas_limit: None,
+     }));
+ 
+     assert_eq!(
+@@ -1650,6 +1651,43 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
+     assert!(data["network"].get("rpc_url").is_none());
+ }
+ 
++#[test]
++fn an_app_gas_limit_keeps_the_data_from_every_endpoint() {
++    // No eth_estimateGas in the sequence: asking for one would fail the test.
++    let rpc_url = spawn_rpc_sequence_server(vec![
++        ("eth_getTransactionCount", json!("0x7")),
++        ("eth_gasPrice", json!("0x3b9aca00")),
++    ]);
++    let mut provider = provider_with_rpc(rpc_url);
++    let data = ok_data(provider.handle(Request::PrepareTransaction {
++        network: "esc-local".to_string(),
++        from: "0x0000000000000000000000000000000000000001".to_string(),
++        to: "0x0000000000000000000000000000000000000002".to_string(),
++        value: "0x0".to_string(),
++        data: Some("0x1234".to_string()),
++        gas_limit: Some("0x249F0".to_string()),
++    }));
++    assert_eq!(data["gas_limit"], "0x249f0");
++
++    for bad in [
++        "0x0",
++        "0x5207",
++        "0x01c9c381",
++        "0x249f00000000000000",
++        "150000",
++    ] {
++        let response = provider.handle(Request::PrepareTransaction {
++            network: "esc-local".to_string(),
++            from: "0x0000000000000000000000000000000000000001".to_string(),
++            to: "0x0000000000000000000000000000000000000002".to_string(),
++            value: "0x0".to_string(),
++            data: None,
++            gas_limit: Some(bad.to_string()),
++        });
++        assert_eq!(error_code(response), "invalid_gas_limit", "{bad}");
++    }
++}
++
+ #[test]
+ fn prepare_transaction_rejects_oversized_data_before_backend() {
+     let mut provider = provider_with_rpc("http://127.0.0.1:9".to_string());
+@@ -1660,6 +1698,7 @@ fn prepare_transaction_rejects_oversized_data_before_backend() {
+         to: "0x0000000000000000000000000000000000000002".to_string(),
+         value: "0x0".to_string(),
+         data: Some(oversized),
++        gas_limit: None,
+     });
+ 
+     assert_eq!(error_code(response), "invalid_data");
+diff --git a/capsules/chain-provider/src/validation.rs b/capsules/chain-provider/src/validation.rs
+index 43e2e703..c607c589 100644
+--- a/capsules/chain-provider/src/validation.rs
++++ b/capsules/chain-provider/src/validation.rs
+@@ -80,6 +80,26 @@ pub(super) fn validate_hex_quantity(value: &str, label: &str) -> Result<(), Stri
+     Ok(())
+ }
+ 
++/// The most gas an app may ask for in one transaction.
++pub(super) const MAX_APP_GAS_LIMIT: u64 = 30_000_000;
++
++/// A gas limit given by the app: a canonical hex quantity from 21,000 up to
++/// [`MAX_APP_GAS_LIMIT`].
++pub(super) fn validate_app_gas_limit(value: &str) -> Result<(), String> {
++    validate_hex_quantity(value, "gas limit")?;
++    let raw = &value[2..];
++    if raw.len() > 1 && raw.starts_with('0') {
++        return Err("gas limit must have no leading zeros".to_string());
++    }
++    let gas = u64::from_str_radix(raw, 16).map_err(|_| "gas limit is too large".to_string())?;
++    if !(21_000..=MAX_APP_GAS_LIMIT).contains(&gas) {
++        return Err(format!(
++            "gas limit must be from 21000 to {MAX_APP_GAS_LIMIT}"
++        ));
++    }
++    Ok(())
++}
++
+ pub(super) fn validated_rpc_quantity(value: &Value, label: &str) -> Result<String, String> {
+     let value = value
+         .as_str()
 diff --git a/capsules/wallet-provider/src/approval.rs b/capsules/wallet-provider/src/approval.rs
 index dfa639f8..e1973d5a 100644
 --- a/capsules/wallet-provider/src/approval.rs
@@ -69,10 +249,10 @@ index f96bcf74..3b71342f 100755
  
  /// Reserved names for provider targets that only Runtime invocation can reach.
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-index 471b56d0..d0aa5e22 100644
+index 471b56d0..5ae476f4 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-@@ -159,6 +159,134 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
+@@ -159,6 +159,188 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
  
  const BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
  
@@ -107,7 +287,9 @@ index 471b56d0..d0aa5e22 100644
 +    let Ok(response) = runtime_wallet_data(
 +        state,
 +        authority,
-+        elastos_wallet_contract::WalletProviderOperationV2::ListApprovals { include_resolved: true },
++        elastos_wallet_contract::WalletProviderOperationV2::ListApprovals {
++            include_resolved: true,
++        },
 +    )
 +    .await
 +    else {
@@ -115,49 +297,76 @@ index 471b56d0..d0aa5e22 100644
 +    };
 +    let context = authority.verified_context();
 +    let now = now_ts();
-+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
++    let str_of =
++        |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
 +    response
 +        .get("approval_requests")
 +        .and_then(|v| v.as_array())
 +        .is_some_and(|requests| {
 +            requests.iter().any(|request| {
-+                let Some(result) = request.get("signed_result") else { return false };
++                let Some(result) = request.get("signed_result") else {
++                    return false;
++                };
 +                str_of(request, "intent").as_deref() == Some("browser_account_access")
 +                    && str_of(request, "status").as_deref() == Some("completed")
 +                    && str_of(request, "requested_by_actor").as_deref() == Some(context.actor())
 +                    && str_of(request, "principal_id").as_deref() == Some(context.principal_id())
 +                    && str_of(result, "principal_id").as_deref() == Some(context.principal_id())
 +                    && str_of(result, "origin").as_deref() == Some(origin)
-+                    && account_id.is_none_or(|id| str_of(result, "account_id").as_deref() == Some(id))
-+                    && result.get("grant_expires_at").and_then(|v| v.as_u64()).is_some_and(|t| t > now)
++                    && account_id
++                        .is_none_or(|id| str_of(result, "account_id").as_deref() == Some(id))
++                    && result
++                        .get("grant_expires_at")
++                        .and_then(|v| v.as_u64())
++                        .is_some_and(|t| t > now)
 +            })
 +        })
 +}
 +
 +/// Local Neptune development fork: the EVM account the user shared with this app (an
 +/// unexpired account-access grant for its pinned origin), as (account id, address, chain).
-+async fn app_shared_account(state: &GatewayState, authority: &RuntimeWalletAuthority) -> Option<(String, String, String)> {
++async fn app_shared_account(
++    state: &GatewayState,
++    authority: &RuntimeWalletAuthority,
++) -> Option<(String, String, String)> {
 +    let (_, origin) = pinned_app_page(authority)?;
 +    let response = runtime_wallet_data(
 +        state,
 +        authority,
-+        elastos_wallet_contract::WalletProviderOperationV2::ListApprovals { include_resolved: true },
++        elastos_wallet_contract::WalletProviderOperationV2::ListApprovals {
++            include_resolved: true,
++        },
 +    )
 +    .await
 +    .ok()?;
 +    let context = authority.verified_context();
 +    let now = now_ts();
-+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
-+    response.get("approval_requests")?.as_array()?.iter().rev().find_map(|request| {
-+        let result = request.get("signed_result")?;
-+        let fits = text(request, "intent").as_deref() == Some("browser_account_access")
-+            && text(request, "status").as_deref() == Some("completed")
-+            && text(request, "requested_by_actor").as_deref() == Some(context.actor())
-+            && text(request, "principal_id").as_deref() == Some(context.principal_id())
-+            && text(result, "origin").as_deref() == Some(origin.as_str())
-+            && result.get("grant_expires_at").and_then(|v| v.as_u64()).is_some_and(|t| t > now);
-+        fits.then(|| Some((text(result, "account_id")?, text(result, "address")?, text(result, "requested_chain_namespace")?)))?
-+    })
++    let text =
++        |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
++    response
++        .get("approval_requests")?
++        .as_array()?
++        .iter()
++        .rev()
++        .find_map(|request| {
++            let result = request.get("signed_result")?;
++            let fits = text(request, "intent").as_deref() == Some("browser_account_access")
++                && text(request, "status").as_deref() == Some("completed")
++                && text(request, "requested_by_actor").as_deref() == Some(context.actor())
++                && text(request, "principal_id").as_deref() == Some(context.principal_id())
++                && text(result, "origin").as_deref() == Some(origin.as_str())
++                && result
++                    .get("grant_expires_at")
++                    .and_then(|v| v.as_u64())
++                    .is_some_and(|t| t > now);
++            fits.then(|| {
++                Some((
++                    text(result, "account_id")?,
++                    text(result, "address")?,
++                    text(result, "requested_chain_namespace")?,
++                ))
++            })?
++        })
 +}
 +
 +/// Local Neptune development fork: asks the user to approve `text` in Wallet with a passkey,
@@ -169,11 +378,19 @@ index 471b56d0..d0aa5e22 100644
 +    authority: &RuntimeWalletAuthority,
 +    text: &str,
 +) -> Result<String, (StatusCode, String)> {
-+    let (page_url, origin) = pinned_app_page(authority)
-+        .ok_or_else(|| (StatusCode::FORBIDDEN, "only apps ask for operation approvals".to_string()))?;
-+    let (account_id, address, chain_namespace) = app_shared_account(state, authority).await.ok_or_else(|| {
-+        (StatusCode::CONFLICT, "connect elastOS Wallet in the app first: approvals are given there".to_string())
++    let (page_url, origin) = pinned_app_page(authority).ok_or_else(|| {
++        (
++            StatusCode::FORBIDDEN,
++            "only apps ask for operation approvals".to_string(),
++        )
 +    })?;
++    let (account_id, address, chain_namespace) =
++        app_shared_account(state, authority).await.ok_or_else(|| {
++            (
++                StatusCode::CONFLICT,
++                "connect elastOS Wallet in the app first: approvals are given there".to_string(),
++            )
++        })?;
 +    let input = BrowserWalletSignatureRequest {
 +        method: "personal_sign".into(),
 +        params: serde_json::json!([text, address.clone()]),
@@ -184,11 +401,17 @@ index 471b56d0..d0aa5e22 100644
 +        origin: Some(origin),
 +    };
 +    let context = authority.home_launch_context();
-+    let created = create_browser_wallet_signature_request(state, &context, authority, input).await?;
++    let created =
++        create_browser_wallet_signature_request(state, &context, authority, input).await?;
 +    created["approval_request"]["request_id"]
 +        .as_str()
 +        .map(str::to_owned)
-+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Wallet opened no approval".to_string()))
++        .ok_or_else(|| {
++            (
++                StatusCode::SERVICE_UNAVAILABLE,
++                "Wallet opened no approval".to_string(),
++            )
++        })
 +}
 +
 +/// The status of an approval asked by `request_app_operation_approval`: "completed",
@@ -198,16 +421,27 @@ index 471b56d0..d0aa5e22 100644
 +    authority: &RuntimeWalletAuthority,
 +    request_id: &str,
 +) -> Result<String, (StatusCode, String)> {
-+    let (page_url, origin) = pinned_app_page(authority)
-+        .ok_or_else(|| (StatusCode::FORBIDDEN, "only apps ask for operation approvals".to_string()))?;
-+    let status = browser_wallet_approval_status(state, authority, request_id, Some(&page_url), Some(&origin)).await?;
++    let (page_url, origin) = pinned_app_page(authority).ok_or_else(|| {
++        (
++            StatusCode::FORBIDDEN,
++            "only apps ask for operation approvals".to_string(),
++        )
++    })?;
++    let status = browser_wallet_approval_status(
++        state,
++        authority,
++        request_id,
++        Some(&page_url),
++        Some(&origin),
++    )
++    .await?;
 +    Ok(status["status"].as_str().unwrap_or("unknown").to_string())
 +}
 +
  fn validate_browser_wallet_page_origin(
      page_url: &str,
      origin: &str,
-@@ -223,10 +351,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
+@@ -223,10 +405,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -220,7 +454,7 @@ index 471b56d0..d0aa5e22 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -235,6 +363,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -235,6 +417,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
                  );
              }
          };
@@ -231,7 +465,7 @@ index 471b56d0..d0aa5e22 100644
      let response =
          match create_browser_wallet_account_access_request(&state, &authority, input).await {
              Ok(payload) => Json(payload).into_response(),
-@@ -246,10 +378,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -246,10 +432,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -244,7 +478,7 @@ index 471b56d0..d0aa5e22 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -258,6 +390,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -258,6 +444,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
                  );
              }
          };
@@ -255,7 +489,7 @@ index 471b56d0..d0aa5e22 100644
      let context = authority.home_launch_context();
      let response = match create_browser_wallet_transaction_request(
          &state, &context, &authority, input,
-@@ -273,10 +409,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -273,10 +463,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
  pub(in crate::api::gateway) async fn browser_app_wallet_read(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -268,7 +502,7 @@ index 471b56d0..d0aa5e22 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -285,6 +421,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
+@@ -285,6 +475,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
                  );
              }
          };
@@ -279,7 +513,7 @@ index 471b56d0..d0aa5e22 100644
      let context = authority.home_launch_context();
      let response = match browser_wallet_read(&state, &context, &authority, input).await {
          Ok(payload) => Json(payload).into_response(),
-@@ -299,7 +439,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
+@@ -299,7 +493,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
      Json(input): Json<BrowserWalletBroadcastRequest>,
  ) -> Response {
      let authority =
@@ -288,7 +522,7 @@ index 471b56d0..d0aa5e22 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -330,10 +470,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -330,10 +524,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
      State(state): State<GatewayState>,
      headers: HeaderMap,
      Path(request_id): Path<String>,
@@ -301,7 +535,7 @@ index 471b56d0..d0aa5e22 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -342,6 +482,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -342,6 +536,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
                  );
              }
          };
@@ -312,12 +546,33 @@ index 471b56d0..d0aa5e22 100644
      if !is_safe_runtime_id(&request_id) {
          return browser_wallet_cors_response(
              &headers,
-@@ -577,6 +721,14 @@ async fn create_browser_wallet_transaction_request(
+@@ -552,6 +750,19 @@ async fn create_browser_wallet_transaction_request(
+             "transaction data is too large for Browser wallet approval".to_string(),
+         ));
+     }
++    // A gas limit the page names is used as given: the transaction is then not
++    // estimated, so its data (a swap secret, say) reaches no endpoint before
++    // the person approves it. The chain provider checks its bounds.
++    let gas_limit = match tx.get("gas") {
++        None | Some(serde_json::Value::Null) => None,
++        Some(serde_json::Value::String(gas)) if gas.len() <= 18 => Some(gas.to_ascii_lowercase()),
++        Some(_) => {
++            return Err((
++                StatusCode::BAD_REQUEST,
++                "transaction gas must be a hex quantity".to_string(),
++            ))
++        }
++    };
+     let Some(network) = browser_chain_namespace_network(&chain_namespace) else {
+         return Err((
+             StatusCode::BAD_REQUEST,
+@@ -577,6 +788,15 @@ async fn create_browser_wallet_transaction_request(
              "Browser transactions require an EVM wallet account".to_string(),
          ));
      }
 +    if authority.verified_context().actor() != BROWSER_CAPSULE_ID
-+        && !app_account_access_granted(state, authority, Some(&account_id), input.origin.as_deref()).await
++        && !app_account_access_granted(state, authority, Some(&account_id), input.origin.as_deref())
++            .await
 +    {
 +        return Err((
 +            StatusCode::FORBIDDEN,
@@ -327,7 +582,15 @@ index 471b56d0..d0aa5e22 100644
      let stable_request = serde_json::json!({
          "method": method.clone(),
          "params": input.params.clone(),
-@@ -787,7 +939,13 @@ async fn create_browser_wallet_signature_request(
+@@ -605,6 +825,7 @@ async fn create_browser_wallet_transaction_request(
+             to: to.to_string(),
+             value: value.to_string(),
+             data: data.to_string(),
++            gas_limit,
+             approval_reason: format!("Browser page requests {method} on {network}"),
+             metadata: serde_json::json!({
+                 "method": method,
+@@ -787,7 +1008,13 @@ async fn create_browser_wallet_signature_request(
          (
              "browser_personal_sign",
              "browser_personal_sign",
@@ -342,7 +605,7 @@ index 471b56d0..d0aa5e22 100644
              serde_json::json!([message, requested_address.clone()]),
              Some(message.to_string()),
              None,
-@@ -975,7 +1133,7 @@ fn bind_completed_browser_signature_caller(
+@@ -975,7 +1202,7 @@ fn bind_completed_browser_signature_caller(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -351,7 +614,7 @@ index 471b56d0..d0aa5e22 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1036,7 +1194,7 @@ fn browser_account_access_request_payload<'a>(
+@@ -1036,7 +1263,7 @@ fn browser_account_access_request_payload<'a>(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -360,7 +623,7 @@ index 471b56d0..d0aa5e22 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1283,7 +1441,7 @@ async fn browser_wallet_approval_status(
+@@ -1283,7 +1510,7 @@ async fn browser_wallet_approval_status(
                      .get("requested_by_actor")
                      .or_else(|| request.get("capsule_id"))
                      .and_then(|value| value.as_str())
@@ -370,20 +633,26 @@ index 471b56d0..d0aa5e22 100644
          .ok_or_else(|| {
              (
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
-index 54f148d8..261ccbd5 100644
+index 54f148d8..47d1b993 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
-@@ -2,6 +2,9 @@
+@@ -2,6 +2,15 @@
  
  use super::*;
  
 +/// The chain reads an app other than the Browser may make (local Neptune development fork).
-+const APP_CHAIN_READS: &[&str] = &["eth_blockNumber", "eth_call", "eth_getCode", "eth_getLogs", "eth_getTransactionReceipt"];
++const APP_CHAIN_READS: &[&str] = &[
++    "eth_blockNumber",
++    "eth_call",
++    "eth_getCode",
++    "eth_getLogs",
++    "eth_getTransactionReceipt",
++];
 +
  #[cfg(not(test))]
  const BROWSER_WALLET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
  #[cfg(test)]
-@@ -13,6 +16,38 @@ pub(super) async fn browser_wallet_read(
+@@ -13,6 +22,69 @@ pub(super) async fn browser_wallet_read(
      authority: &RuntimeWalletAuthority,
      input: BrowserWalletReadRequest,
  ) -> Result<serde_json::Value, (StatusCode, String)> {
@@ -393,10 +662,19 @@ index 54f148d8..261ccbd5 100644
 +    // chain provider as for the Browser, audited the same way.
 +    if authority.verified_context().actor() != BROWSER_CAPSULE_ID {
 +        if !APP_CHAIN_READS.contains(&input.method.trim()) {
-+            return Err((StatusCode::BAD_REQUEST, format!("{} is not a chain read this app may make", input.method.trim())));
++            return Err((
++                StatusCode::BAD_REQUEST,
++                format!(
++                    "{} is not a chain read this app may make",
++                    input.method.trim()
++                ),
++            ));
 +        }
 +        if !app_account_access_granted(state, authority, None, input.origin.as_deref()).await {
-+            return Err((StatusCode::FORBIDDEN, "share an account with the app in Wallet first".to_string()));
++            return Err((
++                StatusCode::FORBIDDEN,
++                "share an account with the app in Wallet first".to_string(),
++            ));
 +        }
 +        let request_id = browser_effect_request_id("chain-read", input.method.trim());
 +        let audit = |event_type, result, decision| BrowserEffectAuditInput {
@@ -411,22 +689,44 @@ index 54f148d8..261ccbd5 100644
 +            origin: input.origin.as_deref(),
 +            decision,
 +        };
-+        append_browser_effect_audit_or_500(&state.data_dir, audit("browser.chain_read.requested", "requested", "app_typed_read_policy"))?;
-+        let result = tokio::time::timeout(BROWSER_WALLET_READ_TIMEOUT, browser_wallet_read_inner(state, authority, &input))
-+            .await
-+            .unwrap_or_else(|_| Err((StatusCode::GATEWAY_TIMEOUT, "Browser wallet read timed out".to_string())));
-+        let (label, decision) = if result.is_ok() { ("allowed", "provider_mediated_typed_read") } else { ("denied", "fail_closed") };
-+        append_browser_effect_audit_or_500(&state.data_dir, audit("browser.chain_read.completed", label, decision))?;
++        append_browser_effect_audit_or_500(
++            &state.data_dir,
++            audit(
++                "browser.chain_read.requested",
++                "requested",
++                "app_typed_read_policy",
++            ),
++        )?;
++        let result = tokio::time::timeout(
++            BROWSER_WALLET_READ_TIMEOUT,
++            browser_wallet_read_inner(state, authority, &input),
++        )
++        .await
++        .unwrap_or_else(|_| {
++            Err((
++                StatusCode::GATEWAY_TIMEOUT,
++                "Browser wallet read timed out".to_string(),
++            ))
++        });
++        let (label, decision) = if result.is_ok() {
++            ("allowed", "provider_mediated_typed_read")
++        } else {
++            ("denied", "fail_closed")
++        };
++        append_browser_effect_audit_or_500(
++            &state.data_dir,
++            audit("browser.chain_read.completed", label, decision),
++        )?;
 +        return result;
 +    }
      let internet = gateway_browser_internet::effect_for_authority(state, authority, false)
          .await
          .map_err(|_| {
 diff --git a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-index c6742ea3..2423f29b 100644
+index c6742ea3..0d6adaa3 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-@@ -1602,6 +1602,350 @@ pub(super) async fn gateway_library_events_stream(
+@@ -1602,6 +1602,438 @@ pub(super) async fn gateway_library_events_stream(
      response
  }
  
@@ -465,29 +765,55 @@ index c6742ea3..2423f29b 100644
 +> = std::sync::OnceLock::new();
 +
 +fn neptune_price_reply(status: StatusCode, code: &str, message: &str) -> Response {
-+    (status, Json(serde_json::json!({ "status": "error", "code": code, "message": message }))).into_response()
++    (
++        status,
++        Json(serde_json::json!({ "status": "error", "code": code, "message": message })),
++    )
++        .into_response()
 +}
 +
 +/// Ok once this user (`principal_id`) has approved; otherwise the reply to
 +/// send: 202 `approval_pending` while Home asks, 403 `approval_denied` after
 +/// a no (for ten minutes, without asking again). One request at a time per
 +/// user; a poll that fails leaves it pending; every call has a timeout.
-+async fn neptune_price_approval(data_dir: &std::path::Path, principal_id: &str) -> Result<(), Response> {
++async fn neptune_price_approval(
++    data_dir: &std::path::Path,
++    principal_id: &str,
++) -> Result<(), Response> {
 +    let now = crate::auth::now_ts();
-+    let mut approvals = NEPTUNE_PRICE_APPROVALS.get_or_init(Default::default).lock().await;
++    let mut approvals = NEPTUNE_PRICE_APPROVALS
++        .get_or_init(Default::default)
++        .lock()
++        .await;
 +    if approvals.len() > 1024 {
-+        approvals.retain(|_, a| a.granted_until > now || a.denied_until > now || a.pending.is_some());
++        approvals
++            .retain(|_, a| a.granted_until > now || a.denied_until > now || a.pending.is_some());
 +    }
 +    let approval = approvals.entry(principal_id.to_string()).or_default();
 +    if approval.granted_until > now {
 +        return Ok(());
 +    }
-+    let pending_reply = || neptune_price_reply(StatusCode::ACCEPTED, "approval_pending", "Approve showing USD prices in Home.");
++    let pending_reply = || {
++        neptune_price_reply(
++            StatusCode::ACCEPTED,
++            "approval_pending",
++            "Approve showing USD prices in Home.",
++        )
++    };
 +    if approval.denied_until > now {
-+        return Err(neptune_price_reply(StatusCode::FORBIDDEN, "approval_denied", "USD prices were not approved."));
++        return Err(neptune_price_reply(
++            StatusCode::FORBIDDEN,
++            "approval_denied",
++            "USD prices were not approved.",
++        ));
 +    }
-+    let unavailable =
-+        |message: String| neptune_price_reply(StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable", &message);
++    let unavailable = |message: String| {
++        neptune_price_reply(
++            StatusCode::SERVICE_UNAVAILABLE,
++            "approval_unavailable",
++            &message,
++        )
++    };
 +    let coords = load_live_runtime_coords(data_dir)
 +        .await
 +        .ok_or_else(|| unavailable("the Home runtime is not running".into()))?;
@@ -497,7 +823,12 @@ index c6742ea3..2423f29b 100644
 +        .map_err(|e| unavailable(e.to_string()))?;
 +    let api = coords.api_url.trim_end_matches('/').to_string();
 +    let status: serde_json::Value = if let Some((id, token)) = approval.pending.clone() {
-+        match client.get(format!("{api}/api/capability/request/{id}")).bearer_auth(&token).send().await {
++        match client
++            .get(format!("{api}/api/capability/request/{id}"))
++            .bearer_auth(&token)
++            .send()
++            .await
++        {
 +            Ok(reply) if reply.status() == reqwest::StatusCode::NOT_FOUND => {
 +                // The runtime no longer knows it (expired, restarted): ask anew next time.
 +                approval.pending = None;
@@ -542,7 +873,10 @@ index c6742ea3..2423f29b 100644
 +            Err(neptune_price_reply(
 +                StatusCode::FORBIDDEN,
 +                "approval_denied",
-+                &format!("USD prices were not approved ({})", other.unwrap_or("no answer")),
++                &format!(
++                    "USD prices were not approved ({})",
++                    other.unwrap_or("no answer")
++                ),
 +            ))
 +        }
 +    }
@@ -576,7 +910,11 @@ index c6742ea3..2423f29b 100644
 +        if chars.len() <= 64 {
 +            address.to_string()
 +        } else {
-+            format!("{}…{}", chars[..28].iter().collect::<String>(), chars[chars.len() - 16..].iter().collect::<String>())
++            format!(
++                "{}…{}",
++                chars[..28].iter().collect::<String>(),
++                chars[chars.len() - 16..].iter().collect::<String>()
++            )
 +        }
 +    };
 +    let ask = match op {
@@ -642,7 +980,9 @@ index c6742ea3..2423f29b 100644
 +/// 202 `approval_pending` while Wallet asks, 403 `approval_denied` after a no. An approved
 +/// lock also approves the secret of the same swap (so a swap asks once), and an approval that
 +/// is used up by one call is cleared when it is used.
-+use crate::api::gateway::gateway_browser::{app_operation_approval_status, request_app_operation_approval};
++use crate::api::gateway::gateway_browser::{
++    app_operation_approval_status, request_app_operation_approval,
++};
 +
 +async fn neptune_operation_approval(
 +    state: &GatewayState,
@@ -652,10 +992,16 @@ index c6742ea3..2423f29b 100644
 +    request: &serde_json::Value,
 +) -> Result<(), Response> {
 +    let now = crate::auth::now_ts();
-+    let Some(ask) = neptune_ask(op, request, now.saturating_mul(1000)) else { return Ok(()) };
-+    let authority = require_runtime_wallet_authority(&state.data_dir, headers, &[NEPTUNE_SWAP_CAPSULE_ID])
-+        .map_err(|err| gateway_provider_error_response("neptune", err))?;
-+    let mut approvals = NEPTUNE_OP_APPROVALS.get_or_init(Default::default).lock().await;
++    let Some(ask) = neptune_ask(op, request, now.saturating_mul(1000)) else {
++        return Ok(());
++    };
++    let authority =
++        require_runtime_wallet_authority(&state.data_dir, headers, &[NEPTUNE_SWAP_CAPSULE_ID])
++            .map_err(|err| gateway_provider_error_response("neptune", err))?;
++    let mut approvals = NEPTUNE_OP_APPROVALS
++        .get_or_init(Default::default)
++        .lock()
++        .await;
 +    if approvals.len() > 4096 {
 +        approvals.retain(|_, a| a.granted_until > now || a.pending.is_some());
 +    }
@@ -671,11 +1017,20 @@ index c6742ea3..2423f29b 100644
 +    let Some(request_id) = approval.pending.clone() else {
 +        let request_id = request_app_operation_approval(state, &authority, &ask.text)
 +            .await
-+            .map_err(|(status, message): (StatusCode, String)| reply(status, "approval_unavailable", &message))?;
++            .map_err(|(status, message): (StatusCode, String)| {
++                reply(status, "approval_unavailable", &message)
++            })?;
 +        approval.pending = Some(request_id);
-+        return Err(reply(StatusCode::ACCEPTED, "approval_pending", "Approve this in elastOS Wallet."));
++        return Err(reply(
++            StatusCode::ACCEPTED,
++            "approval_pending",
++            "Approve this in elastOS Wallet.",
++        ));
 +    };
-+    match app_operation_approval_status(state, &authority, &request_id).await.as_deref() {
++    match app_operation_approval_status(state, &authority, &request_id)
++        .await
++        .as_deref()
++    {
 +        Ok("completed") => {
 +            if ask.once {
 +                approvals.remove(&id);
@@ -687,16 +1042,27 @@ index c6742ea3..2423f29b 100644
 +                let network = request["network"].as_str().unwrap_or_default();
 +                let swap_id = request["swap_id"].as_str().unwrap_or_default();
 +                if !swap_id.is_empty() {
-+                    let secret = (principal_id.to_string(), neptune_secret_key(network, swap_id));
++                    let secret = (
++                        principal_id.to_string(),
++                        neptune_secret_key(network, swap_id),
++                    );
 +                    approvals.entry(secret).or_default().granted_until = now + 48 * 3600;
 +                }
 +            }
 +            Ok(())
 +        }
-+        Ok("pending") | Err(_) => Err(reply(StatusCode::ACCEPTED, "approval_pending", "Approve this in elastOS Wallet.")),
++        Ok("pending") | Err(_) => Err(reply(
++            StatusCode::ACCEPTED,
++            "approval_pending",
++            "Approve this in elastOS Wallet.",
++        )),
 +        Ok(other) => {
 +            approvals.remove(&id);
-+            Err(reply(StatusCode::FORBIDDEN, "approval_denied", &format!("Not approved in Wallet ({other}).")))
++            Err(reply(
++                StatusCode::FORBIDDEN,
++                "approval_denied",
++                &format!("Not approved in Wallet ({other})."),
++            ))
 +        }
 +    }
 +}
@@ -716,12 +1082,19 @@ index c6742ea3..2423f29b 100644
 +    launch_id: &str,
 +) -> Result<serde_json::Value, String> {
 +    let topic = || -> Result<String, String> {
-+        let topic = body.get("topic").and_then(serde_json::Value::as_str).unwrap_or_default();
++        let topic = body
++            .get("topic")
++            .and_then(serde_json::Value::as_str)
++            .unwrap_or_default();
 +        let ours = topic == NEPTUNE_SWAP_TOPIC_PREFIX
-+            || topic.strip_prefix(NEPTUNE_SWAP_TOPIC_PREFIX).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('-'));
++            || topic
++                .strip_prefix(NEPTUNE_SWAP_TOPIC_PREFIX)
++                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('-'));
 +        let ok = ours
 +            && topic.len() <= 128
-+            && topic.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_./".contains(&b));
++            && topic
++                .bytes()
++                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_./".contains(&b));
 +        ok.then(|| topic.to_string()).ok_or_else(|| {
 +            format!("topic must be {NEPTUNE_SWAP_TOPIC_PREFIX} or under {NEPTUNE_SWAP_TOPIC_PREFIX}/ or {NEPTUNE_SWAP_TOPIC_PREFIX}- (a-z, 0-9, -_./, at most 128)")
 +        })
@@ -729,20 +1102,26 @@ index c6742ea3..2423f29b 100644
 +    let party = |topic: &str| {
 +        format!(
 +            "neptune-swap:{}",
-+            &hex::encode(sha2::Sha256::digest(format!("neptune-swap/peer/{launch_id}/{topic}")))[..16]
++            &hex::encode(sha2::Sha256::digest(format!(
++                "neptune-swap/peer/{launch_id}/{topic}"
++            )))[..16]
 +        )
 +    };
 +    Ok(match op {
 +        "gossip_join" | "gossip_leave" => {
 +            let topic = topic()?;
-+            let mut joined = NEPTUNE_SWAP_JOINED.lock().map_err(|_| "topic bookkeeping failed".to_string())?;
++            let mut joined = NEPTUNE_SWAP_JOINED
++                .lock()
++                .map_err(|_| "topic bookkeeping failed".to_string())?;
 +            if joined.len() > 4096 {
 +                joined.clear();
 +            }
 +            let mine = joined.entry(launch_id.to_string()).or_default();
 +            if op == "gossip_join" {
 +                if !mine.contains(&topic) && mine.len() >= NEPTUNE_SWAP_TOPICS_PER_LAUNCH {
-+                    return Err(format!("at most {NEPTUNE_SWAP_TOPICS_PER_LAUNCH} topics at once; leave one first"));
++                    return Err(format!(
++                        "at most {NEPTUNE_SWAP_TOPICS_PER_LAUNCH} topics at once; leave one first"
++                    ));
 +                }
 +                mine.insert(topic.clone());
 +            } else {
@@ -751,9 +1130,14 @@ index c6742ea3..2423f29b 100644
 +            serde_json::json!({ "op": op, "topic": topic })
 +        }
 +        "gossip_send" => {
-+            let message = body.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
++            let message = body
++                .get("message")
++                .and_then(serde_json::Value::as_str)
++                .unwrap_or_default();
 +            if message.is_empty() || message.len() > NEPTUNE_SWAP_MESSAGE_MAX_BYTES {
-+                return Err(format!("message must be 1 to {NEPTUNE_SWAP_MESSAGE_MAX_BYTES} bytes"));
++                return Err(format!(
++                    "message must be 1 to {NEPTUNE_SWAP_MESSAGE_MAX_BYTES} bytes"
++                ));
 +            }
 +            let topic = topic()?;
 +            serde_json::json!({
@@ -762,7 +1146,11 @@ index c6742ea3..2423f29b 100644
 +            })
 +        }
 +        "gossip_recv" => {
-+            let limit = body.get("limit").and_then(serde_json::Value::as_u64).unwrap_or(50).clamp(1, 50);
++            let limit = body
++                .get("limit")
++                .and_then(serde_json::Value::as_u64)
++                .unwrap_or(50)
++                .clamp(1, 50);
 +            let topic = topic()?;
 +            let party = party(&topic);
 +            serde_json::json!({
@@ -777,7 +1165,7 @@ index c6742ea3..2423f29b 100644
  pub(super) async fn gateway_provider_proxy(
      State(state): State<GatewayState>,
      Path((scheme, op)): Path<(String, String)>,
-@@ -1702,6 +2046,35 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1702,6 +2134,38 @@ pub(super) async fn gateway_provider_proxy(
                      .into_response()
              }
          },
@@ -785,11 +1173,12 @@ index c6742ea3..2423f29b 100644
 +        // the neptune provider's typed operations, nothing else does.
 +        "neptune" => match op.as_str() {
 +            "networks" | "status" | "wallet_status" | "wallet_create" | "wallet_import"
-+            | "wallet_receive" | "wallet_rebuild" | "wallet_sync" | "wallet_balance" | "wallet_send"
-+            | "wallet_addresses" | "wallet_new_address" | "wallet_history" | "wallet_send_status"
-+            | "prices" | "solver_identity" | "offer_sign" | "job_status" | "htlc_claim_lock"
-+            | "htlc_prepare" | "htlc_lock" | "htlc_status" | "htlc_check" | "htlc_secret"
-+            | "htlc_claim" | "htlc_refund" | "htlc_spent" | "swap_save" | "swap_list" => &[NEPTUNE_SWAP_CAPSULE_ID],
++            | "wallet_receive" | "wallet_rebuild" | "wallet_sync" | "wallet_balance"
++            | "wallet_send" | "wallet_addresses" | "wallet_new_address" | "wallet_history"
++            | "wallet_send_status" | "prices" | "solver_identity" | "offer_sign" | "job_status"
++            | "htlc_claim_lock" | "htlc_prepare" | "htlc_lock" | "htlc_status" | "htlc_check"
++            | "htlc_secret" | "htlc_claim" | "htlc_refund" | "htlc_spent" | "swap_save"
++            | "swap_list" => &[NEPTUNE_SWAP_CAPSULE_ID],
 +            _ => {
 +                return (
 +                    StatusCode::NOT_FOUND,
@@ -801,7 +1190,9 @@ index c6742ea3..2423f29b 100644
 +        // Local Neptune development fork: neptune-swap speaks on its own
 +        // carrier topics (requests rebuilt by neptune_swap_peer_request).
 +        "peer" => match op.as_str() {
-+            "gossip_join" | "gossip_leave" | "gossip_send" | "gossip_recv" => &[NEPTUNE_SWAP_CAPSULE_ID],
++            "gossip_join" | "gossip_leave" | "gossip_send" | "gossip_recv" => {
++                &[NEPTUNE_SWAP_CAPSULE_ID]
++            }
 +            _ => {
 +                return (
 +                    StatusCode::NOT_FOUND,
@@ -813,33 +1204,36 @@ index c6742ea3..2423f29b 100644
          _ => return (StatusCode::NOT_FOUND, "Gateway provider not found").into_response(),
      };
      let required = match require_home_launch_token_binding(&state.data_dir, &headers, allowed_apps)
-@@ -1727,6 +2100,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1727,6 +2191,12 @@ pub(super) async fn gateway_provider_proxy(
      /* The verified capsule behind the launch token: model runs are bound and
      audited to it, never to a fixed name. */
      let launch_capsule_id = required.launch_context.executable_actor.clone();
 +    if scheme == "neptune" && op == "prices" {
-+        if let Err(response) = neptune_price_approval(&state.data_dir, &context.principal_id).await {
++        if let Err(response) = neptune_price_approval(&state.data_dir, &context.principal_id).await
++        {
 +            return response;
 +        }
 +    }
      if scheme == "net" && matches!(op.as_str(), "http" | "connect" | "resolve" | "stream") {
          return (
              StatusCode::GONE,
-@@ -1757,6 +2135,13 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1757,6 +2227,15 @@ pub(super) async fn gateway_provider_proxy(
              Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
          }
      };
 +    // Local Neptune development fork: a payment, a lock, a swap secret or a new seed only
 +    // after the user approved that exact request in Wallet, never on the launch token alone.
 +    if scheme == "neptune" {
-+        if let Err(response) = neptune_operation_approval(&state, &headers, &principal_id, &op, &request).await {
++        if let Err(response) =
++            neptune_operation_approval(&state, &headers, &principal_id, &op, &request).await
++        {
 +            return response;
 +        }
 +    }
      if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
          return (
              StatusCode::BAD_REQUEST,
-@@ -1839,6 +2224,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1839,6 +2318,11 @@ pub(super) async fn gateway_provider_proxy(
                  }
              }
          }
@@ -851,7 +1245,31 @@ index c6742ea3..2423f29b 100644
      } else {
          request["op"] = serde_json::Value::String(op.clone());
      }
-@@ -4647,3 +5037,91 @@ mod tests {
+@@ -2474,6 +2958,7 @@ fn runtime_custody_purchase_transaction_request(
+         to: stage.to.clone(),
+         value: stage.value.clone(),
+         data: stage.data.clone(),
++        gas_limit: None,
+         approval_reason: "Buy protected content access".to_string(),
+         metadata: serde_json::json!({
+             "product_operation": format!("protected_content_purchase_{}", stage.stage),
+@@ -2997,6 +3482,7 @@ fn runtime_custody_creator_operator_approval_request(
+         to: operative.to_string(),
+         value: "0x0".to_string(),
+         data,
++        gas_limit: None,
+         approval_reason: "Allow the marketplace gateway to deliver sold copies".to_string(),
+         metadata: serde_json::json!({
+             "product_operation": "protected_content_creator_operator_approval",
+@@ -3259,6 +3745,7 @@ fn runtime_custody_creator_transaction_request(
+         to: chain_plan.to.clone(),
+         value: chain_plan.value.clone(),
+         data: chain_plan.data.clone(),
++        gas_limit: None,
+         approval_reason: "Create protected-content creator listing".to_string(),
+         metadata: serde_json::json!({
+             "product_operation": "protected_content_creator_mint",
+@@ -4647,3 +5134,185 @@ mod tests {
          }
      }
  }
@@ -865,24 +1283,60 @@ index c6742ea3..2423f29b 100644
 +    fn only_its_own_topics() {
 +        assert!(req("gossip_join", &json!({"topic": "neptune-swap/test"}), "s").is_ok());
 +        assert!(req("gossip_join", &json!({"topic": "neptune-swap-dev-0a"}), "s").is_ok());
-+        for topic in ["chat", "home-services-requests", "neptune-swapX", "neptune-swapper/x", "neptune-swap/A", ""] {
-+            assert!(req("gossip_join", &json!({ "topic": topic }), "s").is_err(), "{topic}");
++        for topic in [
++            "chat",
++            "home-services-requests",
++            "neptune-swapX",
++            "neptune-swapper/x",
++            "neptune-swap/A",
++            "",
++        ] {
++            assert!(
++                req("gossip_join", &json!({ "topic": topic }), "s").is_err(),
++                "{topic}"
++            );
 +        }
 +        for op in ["connect", "get_ticket", "gossip_join_exact"] {
-+            assert!(req(op, &json!({"topic": "neptune-swap"}), "s").is_err(), "{op}");
++            assert!(
++                req(op, &json!({"topic": "neptune-swap"}), "s").is_err(),
++                "{op}"
++            );
 +        }
 +    }
 +
 +    #[test]
 +    fn a_launch_joins_a_few_topics_at_most() {
 +        for i in 0..super::NEPTUNE_SWAP_TOPICS_PER_LAUNCH {
-+            assert!(req("gossip_join", &json!({ "topic": format!("neptune-swap/t{i}") }), "many").is_ok());
++            assert!(req(
++                "gossip_join",
++                &json!({ "topic": format!("neptune-swap/t{i}") }),
++                "many"
++            )
++            .is_ok());
 +        }
-+        assert!(req("gossip_join", &json!({"topic": "neptune-swap/one-more"}), "many").is_err());
-+        assert!(req("gossip_join", &json!({"topic": "neptune-swap/t0"}), "many").is_ok(), "already joined");
++        assert!(req(
++            "gossip_join",
++            &json!({"topic": "neptune-swap/one-more"}),
++            "many"
++        )
++        .is_err());
++        assert!(
++            req("gossip_join", &json!({"topic": "neptune-swap/t0"}), "many").is_ok(),
++            "already joined"
++        );
 +        assert!(req("gossip_leave", &json!({"topic": "neptune-swap/t0"}), "many").is_ok());
-+        assert!(req("gossip_join", &json!({"topic": "neptune-swap/one-more"}), "many").is_ok());
-+        assert!(req("gossip_join", &json!({"topic": "neptune-swap/t9"}), "other-launch").is_ok());
++        assert!(req(
++            "gossip_join",
++            &json!({"topic": "neptune-swap/one-more"}),
++            "many"
++        )
++        .is_ok());
++        assert!(req(
++            "gossip_join",
++            &json!({"topic": "neptune-swap/t9"}),
++            "other-launch"
++        )
++        .is_ok());
 +    }
 +
 +    #[test]
@@ -896,21 +1350,52 @@ index c6742ea3..2423f29b 100644
 +        let party = sent["sender_id"].as_str().unwrap();
 +        assert!(party.starts_with("neptune-swap:") && !party.contains("session-a"));
 +        assert!(sent.get("signature").is_none() && sent.get("ts").is_none());
-+        let recv = req("gossip_recv", &json!({"topic": "neptune-swap", "consumer_id": "solver", "limit": 999}), "session-a").unwrap();
-+        assert_eq!((recv["consumer_id"].as_str(), recv["skip_sender_id"].as_str()), (Some(party), Some(party)));
++        let recv = req(
++            "gossip_recv",
++            &json!({"topic": "neptune-swap", "consumer_id": "solver", "limit": 999}),
++            "session-a",
++        )
++        .unwrap();
++        assert_eq!(
++            (
++                recv["consumer_id"].as_str(),
++                recv["skip_sender_id"].as_str()
++            ),
++            (Some(party), Some(party))
++        );
 +        assert_eq!(recv["limit"], 50);
-+        let other = req("gossip_recv", &json!({"topic": "neptune-swap"}), "session-b").unwrap();
++        let other = req(
++            "gossip_recv",
++            &json!({"topic": "neptune-swap"}),
++            "session-b",
++        )
++        .unwrap();
 +        assert_ne!(other["consumer_id"].as_str(), Some(party));
 +        // Another topic, another sender id: nothing links the two.
-+        let elsewhere = req("gossip_recv", &json!({"topic": "neptune-swap/offers/main"}), "session-a").unwrap();
++        let elsewhere = req(
++            "gossip_recv",
++            &json!({"topic": "neptune-swap/offers/main"}),
++            "session-a",
++        )
++        .unwrap();
 +        assert_ne!(elsewhere["consumer_id"].as_str(), Some(party));
 +    }
 +
 +    #[test]
 +    fn messages_are_bounded() {
 +        let big = "a".repeat(64 * 1024 + 1);
-+        assert!(req("gossip_send", &json!({"topic": "neptune-swap", "message": big}), "s").is_err());
-+        assert!(req("gossip_send", &json!({"topic": "neptune-swap", "message": ""}), "s").is_err());
++        assert!(req(
++            "gossip_send",
++            &json!({"topic": "neptune-swap", "message": big}),
++            "s"
++        )
++        .is_err());
++        assert!(req(
++            "gossip_send",
++            &json!({"topic": "neptune-swap", "message": ""}),
++            "s"
++        )
++        .is_err());
 +    }
 +}
 +
@@ -921,33 +1406,192 @@ index c6742ea3..2423f29b 100644
 +
 +    #[test]
 +    fn payments_locks_secrets_and_seeds_ask_claims_and_refunds_do_not() {
-+        let send = json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "5", "fee": "0.05"});
++        let send =
++            json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "5", "fee": "0.05"});
 +        let ask = neptune_ask("wallet_send", &send, 0).unwrap();
-+        assert!(ask.text.contains("send 5 NPT") && ask.text.contains("nolgam1abc") && ask.text.contains("neptune-main"));
++        assert!(
++            ask.text.contains("send 5 NPT")
++                && ask.text.contains("nolgam1abc")
++                && ask.text.contains("neptune-main")
++        );
 +        // A real Neptune address is thousands of characters: shown by its ends, bound whole.
 +        let long = format!("nolgar1{}", "q".repeat(4000));
-+        let ask_long = neptune_ask("wallet_send", &json!({"network": "neptune-main", "to": long, "amount": "5", "fee": "0.05"}), 0).unwrap();
++        let ask_long = neptune_ask(
++            "wallet_send",
++            &json!({"network": "neptune-main", "to": long, "amount": "5", "fee": "0.05"}),
++            0,
++        )
++        .unwrap();
 +        assert!(ask_long.text.len() < 200 && ask_long.key.contains(&long));
-+        assert!(ask.once && !ask.text.chars().any(char::is_control), "one line, used once");
++        assert!(
++            ask.once && !ask.text.chars().any(char::is_control),
++            "one line, used once"
++        );
 +        // Another amount or address is another approval.
-+        let more = json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "50", "fee": "0.05"});
++        let more =
++            json!({"network": "neptune-main", "to": "nolgam1abc", "amount": "50", "fee": "0.05"});
 +        assert_ne!(neptune_ask("wallet_send", &more, 0).unwrap().key, ask.key);
 +        let lock = json!({"network": "neptune-main", "amount": "1", "fee": "0.05", "claim_lock": "ab", "refund_after_ms": 7_200_000u64, "swap_id": "00112233445566778899"});
 +        let ask = neptune_ask("htlc_lock", &lock, 0).unwrap();
 +        assert!(ask.text.contains("lock 1 NPT") && ask.text.contains("2 h") && !ask.once);
 +        for op in ["htlc_secret", "wallet_create", "wallet_import"] {
-+            assert!(neptune_ask(op, &json!({"network": "neptune-main", "swap_id": "aa"}), 0).is_some(), "{op}");
++            assert!(
++                neptune_ask(op, &json!({"network": "neptune-main", "swap_id": "aa"}), 0).is_some(),
++                "{op}"
++            );
 +        }
-+        for op in ["htlc_claim", "htlc_refund", "wallet_sync", "wallet_balance", "status", "htlc_check"] {
-+            assert!(neptune_ask(op, &json!({"network": "neptune-main"}), 0).is_none(), "{op}");
++        for op in [
++            "htlc_claim",
++            "htlc_refund",
++            "wallet_sync",
++            "wallet_balance",
++            "status",
++            "htlc_check",
++        ] {
++            assert!(
++                neptune_ask(op, &json!({"network": "neptune-main"}), 0).is_none(),
++                "{op}"
++            );
 +        }
 +    }
 +}
+diff --git a/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs b/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
+index e25eb40b..25c5713f 100644
+--- a/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
+@@ -46,6 +46,9 @@ pub(in crate::api::gateway) struct RuntimeTransactionRequest {
+     pub(in crate::api::gateway) to: String,
+     pub(in crate::api::gateway) value: String,
+     pub(in crate::api::gateway) data: String,
++    /// A gas limit given by the caller. With one, the chain provider makes no
++    /// estimate, so the data reaches no endpoint before it is approved.
++    pub(in crate::api::gateway) gas_limit: Option<String>,
+     pub(in crate::api::gateway) approval_reason: String,
+     pub(in crate::api::gateway) metadata: Value,
+ }
+@@ -1623,19 +1626,18 @@ async fn prepare_chain_transaction(
+                 "transaction request has an invalid EVM namespace".to_string(),
+             )
+         })?;
+-    let intent = transaction_chain_data(
+-        state,
+-        &transaction_authority(authority),
+-        json!({
+-            "op": "prepare_transaction",
+-            "network": request.network,
+-            "from": request.address,
+-            "to": request.to,
+-            "value": request.value,
+-            "data": request.data,
+-        }),
+-    )
+-    .await?;
++    let mut prepare = json!({
++        "op": "prepare_transaction",
++        "network": request.network,
++        "from": request.address,
++        "to": request.to,
++        "value": request.value,
++        "data": request.data,
++    });
++    if let Some(gas_limit) = &request.gas_limit {
++        prepare["gas_limit"] = json!(gas_limit);
++    }
++    let intent = transaction_chain_data(state, &transaction_authority(authority), prepare).await?;
+     if intent.get("schema").and_then(Value::as_str)
+         != Some("elastos.chain.unsigned_transaction_intent/v1")
+         || intent.get("transaction_type").and_then(Value::as_str) != Some("eip155_legacy")
+@@ -1660,6 +1662,12 @@ async fn prepare_chain_transaction(
+             .is_some_and(|to| to.eq_ignore_ascii_case(&request.to))
+         || intent.get("value").and_then(Value::as_str) != Some(request.value.as_str())
+         || intent.get("data").and_then(Value::as_str) != Some(request.data.as_str())
++        || request.gas_limit.as_ref().is_some_and(|gas_limit| {
++            !intent
++                .get("gas_limit")
++                .and_then(Value::as_str)
++                .is_some_and(|got| got.eq_ignore_ascii_case(gas_limit))
++        })
+         || intent
+             .get("requires_wallet_approval")
+             .and_then(Value::as_bool)
+@@ -1764,7 +1772,7 @@ fn validate_transaction_request(
+ pub(in crate::api::gateway) fn transaction_request_binding(
+     request: &RuntimeTransactionRequest,
+ ) -> Value {
+-    canonical_json(json!({
++    let mut binding = json!({
+         "source": request.source,
+         "account_id": request.account_id,
+         "address": request.address.to_ascii_lowercase(),
+@@ -1775,7 +1783,13 @@ pub(in crate::api::gateway) fn transaction_request_binding(
+         "data": request.data,
+         "approval_reason": request.approval_reason,
+         "metadata": request.metadata,
+-    }))
++    });
++    // Only a request that names a gas limit binds one, so the bindings of
++    // effects recorded before gas limits existed stay as they were.
++    if let Some(gas_limit) = &request.gas_limit {
++        binding["gas_limit"] = json!(gas_limit.to_ascii_lowercase());
++    }
++    canonical_json(binding)
+ }
+ 
+ fn validate_approval_snapshot(
+@@ -2977,6 +2991,32 @@ mod exact_signed_transaction_tests {
+         }
+     }
+ 
++    #[test]
++    fn a_named_gas_limit_is_bound_and_an_unnamed_one_changes_nothing() {
++        let mut request = RuntimeTransactionRequest {
++            source: "browser_wallet",
++            effect_id: "effect".to_string(),
++            request_sha256: "sha".to_string(),
++            account_id: "account".to_string(),
++            address: "0x1111111111111111111111111111111111111111".to_string(),
++            chain_namespace: "eip155:8453".to_string(),
++            network: "base-mainnet".to_string(),
++            to: "0x2222222222222222222222222222222222222222".to_string(),
++            value: "0x0".to_string(),
++            data: "0x1234".to_string(),
++            gas_limit: None,
++            approval_reason: "reason".to_string(),
++            metadata: json!({}),
++        };
++        let unnamed = transaction_request_binding(&request);
++        assert!(unnamed.get("gas_limit").is_none());
++        request.gas_limit = Some("0x249F0".to_string());
++        let named = transaction_request_binding(&request);
++        assert_eq!(named["gas_limit"], "0x249f0");
++        request.gas_limit = Some("0x249f1".to_string());
++        assert_ne!(transaction_request_binding(&request), named);
++    }
++
+     #[test]
+     fn exact_eip155_signature_binds_reviewed_fields_signer_chain_and_hash() {
+         let key = signing_key(0x11);
+@@ -3577,6 +3617,7 @@ mod approved_request_resume_tests {
+             to: "0x2222222222222222222222222222222222222222".to_string(),
+             value: "0x0".to_string(),
+             data: "0x1234".to_string(),
++            gas_limit: None,
+             approval_reason: "Creator mint approval".to_string(),
+             metadata: json!({ "flow": "protected-content-creator-mint" }),
+         };
+@@ -3704,6 +3745,7 @@ mod approved_request_resume_tests {
+             to: "0x2222222222222222222222222222222222222222".to_string(),
+             value: "0x0".to_string(),
+             data: "0x1234".to_string(),
++            gas_limit: None,
+             approval_reason: "Creator mint approval".to_string(),
+             metadata: json!({ "flow": "protected-content-creator-mint" }),
+         };
 diff --git a/elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs b/elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs
-index b6ab198f..f6aa79f5 100644
+index b6ab198f..904fb188 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_wallet_approvals.rs
-@@ -539,12 +539,12 @@ fn wallet_account_access_review(value: &serde_json::Value) -> Option<serde_json:
+@@ -539,12 +539,15 @@ fn wallet_account_access_review(value: &serde_json::Value) -> Option<serde_json:
      if value.get("intent")?.as_str()? != "browser_account_access" {
          return None;
      }
@@ -960,12 +1604,27 @@ index b6ab198f..f6aa79f5 100644
 +    // Local Neptune development fork: the apps the gateway lets use the wallet bridge, named
 +    // from their launch token; the review shows the origin the gateway pinned for them.
 +    if !matches!(
-+        value.get("requested_by_actor").or_else(|| value.get("capsule_id"))?.as_str()?,
++        value
++            .get("requested_by_actor")
++            .or_else(|| value.get("capsule_id"))?
++            .as_str()?,
 +        BROWSER_CAPSULE_ID | "neptune-swap"
 +    ) {
          return None;
      }
      let payload = value.get("payload")?.as_object()?;
+diff --git a/elastos/crates/elastos-server/src/api/gateway_wallet_send.rs b/elastos/crates/elastos-server/src/api/gateway_wallet_send.rs
+index 2bb680bc..9b3b0b05 100644
+--- a/elastos/crates/elastos-server/src/api/gateway_wallet_send.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_wallet_send.rs
+@@ -111,6 +111,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
+                 to: input.to.clone(),
+                 value,
+                 data: "0x".to_string(),
++                gas_limit: None,
+                 approval_reason: format!(
+                     "Wallet sends {} native units on {}",
+                     input.amount, network
 diff --git a/elastos/crates/elastos-server/src/runtime_control.rs b/elastos/crates/elastos-server/src/runtime_control.rs
 index 5ed2ec1b..81f8b00e 100644
 --- a/elastos/crates/elastos-server/src/runtime_control.rs
@@ -982,10 +1641,10 @@ index 5ed2ec1b..81f8b00e 100644
  }
  
 diff --git a/elastos/crates/elastos-server/src/server_infra.rs b/elastos/crates/elastos-server/src/server_infra.rs
-index c575eed6..2f893a81 100644
+index c575eed6..fd817109 100644
 --- a/elastos/crates/elastos-server/src/server_infra.rs
 +++ b/elastos/crates/elastos-server/src/server_infra.rs
-@@ -1195,6 +1195,29 @@ async fn setup_server_infrastructure_impl(
+@@ -1195,6 +1195,32 @@ async fn setup_server_infrastructure_impl(
          Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
      }
  
@@ -1009,7 +1668,10 @@ index c575eed6..2f893a81 100644
 +            Err(e) => tracing::warn!("Failed to spawn neptune-provider: {}", e),
 +        },
 +        Ok(None) => {}
-+        Err(e) => tracing::warn!("Skipping neptune-provider due to verification failure: {}", e),
++        Err(e) => tracing::warn!(
++            "Skipping neptune-provider due to verification failure: {}",
++            e
++        ),
 +    }
 +
      // Retained Browser helpers from an earlier release stay stopped where
