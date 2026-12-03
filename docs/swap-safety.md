@@ -6,7 +6,9 @@ SECURITY.md.
 
 A swap has two hashed timelocks: Neptune's HTLC lock script (`crates/htlc`) and the
 `NeptuneHtlc` contract on Base (`contracts/htlc-evm`). Each pays its receiver with the
-secret before its timeout and returns to its sender after it.
+secret and returns to its sender after its timeout. On Base a claim closes at the refund
+time; on Neptune (as on Bitcoin) the claim path never closes, so past the refund time a
+claim and a refund race, and whoever lands first wins.
 
 ## 1. Who holds the secret
 
@@ -30,6 +32,8 @@ shorter one, and the NPT giver reveals the secret by claiming it.
 | Last moment to reveal | 1 h before the other chain's refund | `claim_margin_secs`, `may_reveal` |
 
 - The Neptune refund time is read from the lock script itself, never from a message.
+- A Neptune claim is still tried after the lock's refund time (app, solver and the finishing
+  of locks found by a restore): the lock script allows it, and it races the giver's refund.
 - Bitcoin (`crates/btc-htlc`) gets longer values (6 h least lock, 6 h gap, 3 h margin). Its
   refund counts in **seconds** like every other deadline (a time lock, BIP 113): it opens
   once the median time of the last 11 blocks passes the refund time, about an hour behind
@@ -94,7 +98,12 @@ shorter one, and the NPT giver reveals the secret by claiming it.
   can still land (Base's clock before the refund time). From the Neptune refund time a swap
   still claiming takes its NPT back.
 - The solver does the same with its own claim: kept by hash before it is sent, sent again only
-  after ten minutes and only before the refund time.
+  after ten minutes and only before the refund time, each time replacing the one before (same
+  nonce, a quarter more gas price), so a claim stuck at too low a price never holds it back.
+  Every solver transaction refuses a gas price above a cap (`EVM_MAX_GAS_PRICE_WEI`, 100
+  gwei by default). Its EVM lock is sent again only after ten minutes, likewise replacing.
+- A claim asked for in Wallet counts as revealed until Wallet says it was declined: a page
+  closed right after the approval keeps claiming on its next start.
 - A Neptune claim pays more as its deadline nears (0.05 NPT, up to 0.5 in its last half hour).
 - **Open:** a fee-bump policy for Base claims through Wallet, and a Neptune fee that follows
   the network.
@@ -160,9 +169,14 @@ claim (`htlc_secret`, declared as a `rights` method).
 What the app may do on its launch token alone, and what needs the user: an NPT payment, a swap
 lock, the swap secret and a new or imported seed each wait for a passkey approval in Wallet,
 bound to the operation's exact terms. Claims and refunds run without one, by design: they
-only pay this wallet back (a refund only from its time). The swap journal is written without
-one, but the provider refuses a write that would undo what a swap committed to (its terms and
-keys, a lock asked for or sent, a secret revealed, the lock it was revealed against).
+only pay this wallet back (a refund only from its time), and the provider caps their fee at
+the highest claim fee (0.5 NPT) and spends a lock's input back only well past its refund
+time. A lock is made only for a prepared swap: asked again, it is the same lock, so one
+approval never makes a second. The swap journal is written without one, but the provider
+refuses a write that would undo what a swap committed to (its terms and keys, a lock asked
+for or sent and the times it rests on, a secret revealed, the lock it was revealed against).
+**Open:** a page holding the launch token can still mark an open swap finished, after which
+the app stops driving it; the journal cannot tell that from a real ending.
 
 ## 10. ELA on the Elastos main chain
 
@@ -213,14 +227,24 @@ the timeout rules and the Runtime patch; the open items above closed; small amou
 **Two sources for Base.** The host reads Base from two endpoints when a second is configured
 (`BASE_SECOND_RPC_URL`), and the app starts no swap without one. Before revealing, the
 solver's lock and its block must agree on both, with depth the lesser of the two, and "too
-late" takes the later of their clocks; a claim either shows counts; a lock counts as never
-landed, absent or refunded only on both; a Base refund starts once either clock is past its
-refund time. Both sources are only as independent as the endpoints chosen. The solver reads
-its own node.
+late" takes the later of their clocks, the lock's depth read again on the pass that reveals;
+a claim (and its secret) either shows counts, and the secret is kept once found; a lock
+counts as never landed (by the earlier of their clocks), absent or refunded only on both; a
+Base refund starts once either clock is past its refund time and is never held back by the
+second source, nor is a claim asked again once the secret may be out. The second source must
+be another host than the first (a loopback test chain excepted), or it is left out. Both
+sources are only as independent as the endpoints chosen; the second one's chain id is not
+read back yet. The solver reads its own node.
+
+**Restore.** A swap lock found on the chain after the swap file was lost is finished from the
+chain alone. A lock this wallet received counts as settled only once this wallet's own Base
+lock under the same hash lock was looked for (with a Wallet account connected, from before
+the swap began) and is settled or not there; a different account than the swap's is not
+searched. Records sealed to a note key count only for this wallet's own claim keys.
 
 Open from the review of December 2026: the signed claim sent through the second source as
 well; a party that composes a Neptune block can still make a
 lock unspendable (both parties know its opening); a user who receives NPT must have the app
 open within the claim window (a watchtower would remove that); coins at or below the
-lustration barrier are left out of payments and locks rather than lustrated; a per-message sender id on the carrier; the
-lockfile's RustSec advisories.
+lustration barrier are left out of payments and locks rather than lustrated; a per-message sender id on the carrier (the
+gateway tracks 256 per launch); the lockfile's RustSec advisories.
