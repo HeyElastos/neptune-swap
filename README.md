@@ -62,7 +62,8 @@ open an issue or a pull request, and let us build it together.
   each with tests; lock, claim and refund run on regtest and a local chain.
 - **Solver** and user roles over the elastOS carrier (gossip).
 - **Capsule UI** in Slint and Rust, compiled to wasm: swap form, wallet, standing offers,
-  solver mode, optional USD reference prices (approved by the user in Home), the other leg
+  solver mode, optional USD reference prices (turned on by the user in the app; that switch is
+  the consent, Home shows no prompt for them), the other leg
   through elastOS Wallet.
 
 ## Layout

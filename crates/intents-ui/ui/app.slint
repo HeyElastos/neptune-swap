@@ -1872,6 +1872,12 @@ export component AppWindow inherits Window {
                     font-size: Ty.small;
                     wrap: word-wrap;
                 }
+                Text {
+                    text: "Private, with one limit: the trader sees your Wallet account when you accept, and all swaps from this Home use that account. Others on the market never see it.";
+                    color: Skin.muted;
+                    font-size: Ty.small;
+                    wrap: word-wrap;
+                }
                 if root.show-details: Text {
                     text: (root.show-json ? "▾ " : "▸ ") + "Message as signed";
                     color: Skin.accent-text;

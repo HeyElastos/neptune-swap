@@ -4,9 +4,11 @@ Every advisory that applies to the lockfile is either fixed by an update or list
 the reason it stays. The list is the 13 entries the security review of 2026-12-02 found
 applying to the lockfile; the crates pulling each in were read from `cargo tree`.
 
-## Fixed by a compatible update
+## Fixed by a compatible update (not yet run)
 
-`cargo update -p ctutils -p rustix@1.1.5 -p url` moves these to patched versions:
+`cargo update -p ctutils -p rustix@1.1.5 -p url` moves these to patched versions. It downloads
+the new versions from crates.io and waits for the owner's go-ahead; until it is run,
+`Cargo.lock` still holds the versions below:
 
 | Advisory | Crate | Kind | Patched | Pulled in by |
 |---|---|---|---|---|

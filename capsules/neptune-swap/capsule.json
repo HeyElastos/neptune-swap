@@ -141,9 +141,9 @@
         },
         {
           "id": "prices.view",
-          "description": "Show USD reference prices, only once the user turns them on in the app (the price sources see this computer's address)",
+          "description": "Show USD reference prices, only once the user turns them on in the app (that switch is the consent; the price sources see this computer's address)",
           "risk": "read",
-          "approval": "user",
+          "approval": "runtime_policy",
           "audit": "summary",
           "resource": "elastos://neptune/prices",
           "operation": "prices"

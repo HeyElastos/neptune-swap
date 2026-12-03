@@ -267,6 +267,10 @@ async fn hear(state: &Shared, net: Net, topic: &str) -> Result<(), String> {
         let mut s = state.borrow_mut();
         s.joined = Some((topic.to_string(), net));
         s.board = Board::default();
+    } else {
+        // Joined again on every read (the gateway answers a repeated join as before): a gateway
+        // that restarted has forgotten the join, and reads only topics a launch joined.
+        join(topic, &token).await?;
     }
     for _ in 0..RECV_CALLS {
         let reply = runtime::peer("gossip_recv", &json!({ "topic": topic, "limit": RECV_BATCH }), &token)

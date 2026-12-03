@@ -92,22 +92,12 @@ mod web {
         })
     }
 
-    /// The origin of the Home page that frames this one: the browser's own
-    /// record of it, else the referrer's origin. The token goes to that origin
-    /// only, never to whatever frames the page.
+    /// Home's origin: the Home gateway serves this page under `/apps/<app>/` on its own origin,
+    /// so that is this page's origin. The token is posted to it only: a page of any other
+    /// origin that frames this one gets nothing.
     fn home_origin() -> Option<String> {
         let location = Reflect::get(&window(), &"location".into()).ok()?;
-        let from_ancestors = Reflect::get(&location, &"ancestorOrigins".into())
-            .ok()
-            .and_then(|list| Reflect::get(&list, &0.into()).ok())
-            .and_then(|v| v.as_string());
-        let from_referrer = || {
-            let document: wasm_bindgen::JsValue = window().document()?.into();
-            let referrer = Reflect::get(&document, &"referrer".into()).ok()?.as_string()?;
-            let (scheme, rest) = referrer.split_once("://")?;
-            Some(format!("{scheme}://{}", rest.split('/').next()?))
-        };
-        from_ancestors.or_else(from_referrer).filter(|o| !o.is_empty() && o != "null")
+        Reflect::get(&location, &"origin".into()).ok()?.as_string().filter(|o| !o.is_empty() && o != "null")
     }
 
     fn post_to_home(kind: &str, token: &str, nonce: &str) {
