@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn only_the_swap_contract_is_accepted() {
-        assert_eq!(check_named_contract("16ddb37eea19508ad313716ceddef89fc342117c"), Ok(()));
+        assert_eq!(check_named_contract("60edc3f6bb1cd81ab96e4cf9c5d61ecd65122edb"), Ok(()));
         assert!(check_named_contract("0xcccccccccccccccccccccccccccccccccccccccc").is_err());
         assert!(check_named_contract("nonsense").is_err());
         assert_eq!(claim_tx(&[1; 32], &[2; 32], "x").to, HTLC_ADDRESS);

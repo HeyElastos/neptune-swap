@@ -164,7 +164,7 @@ fn the_user_gives_npt_for_eth() -> Result<()> {
     let eth = Asset { chain: Chain::Base, symbol: "ETH".into() };
     // The solver gives 0.5 ETH per NPT, 0.1 to 5 ETH a swap.
     let o = offer(eth.clone(), Asset::npt(), 5 * 10u128.pow(17), NAU, 10u128.pow(17), 5 * 10u128.pow(18));
-    let intent = o.intent_for("12".repeat(16), Amount::new(NAU), now() + 600).context("intent")?;
+    let intent = o.intent_for("12".repeat(16), Amount::new(NAU / 2), now() + 600).context("intent")?;
     let user_eth_before = w.evm.balance(&w.user_wallet.address)?;
     let (mut swap, mut deal) = quote_and_accept(&w, intent, &o, &w.user_wallet.address)?;
     assert_eq!(swap.step, Step::Accepted);
@@ -197,6 +197,9 @@ fn the_user_gives_npt_for_eth() -> Result<()> {
     let mut deal = Deal::load(&w.solver_npt)?.into_iter().find(|d| d.intent_digest() == digest).context("the deal's record")?;
     let again = wait("the resumed deal's Base lock", 60, || deal.poll(&w.solver_key, Net::Test, &w.chains()))?;
     assert_eq!(again, evm_notice, "the same lock, announced again");
+    // The app finds the lock on chain by the id its premium named, notice or not.
+    swap.found_evm_lock(&premium_id);
+    assert_eq!(swap.step, Step::CheckEvmLock);
     swap.on_evm_locked(&w.to_user(&swap, &evm_notice)?, now()).map_err(anyhow::Error::msg)?;
 
     // The user reads the lock from the chain, waits for confirmations, then claims.
@@ -211,8 +214,8 @@ fn the_user_gives_npt_for_eth() -> Result<()> {
     w.evm.send(&w.user_wallet, &tx.to, tx.value, tx.data)?;
     swap.finish("claimed");
     let gained = w.evm.balance(&w.user_wallet.address)? as i128 - user_eth_before as i128;
-    println!("user: +{gained} wei (0.5 ETH less gas; the premium came back with the claim)");
-    assert!(gained > 49 * 10i128.pow(16), "the user got about 0.5 ETH");
+    println!("user: +{gained} wei (0.25 ETH less gas; the premium came back with the claim)");
+    assert!(gained > 24 * 10i128.pow(16), "the user got about 0.25 ETH");
     let premium = solver::deal::premium_view(&w.evm, &id, &w.user_wallet.address)?;
     assert!(premium.bound && premium.settled && premium.amount == PREMIUM, "bound, and paid back with the claim");
 
@@ -260,9 +263,9 @@ fn the_user_gives_eth_for_npt() -> Result<()> {
     for tx in swap.evm_lock_txs().map_err(anyhow::Error::msg)? {
         block = w.evm.send(&w.user_wallet, &tx.to, tx.value, tx.data)?.block;
     }
+    // Its notice is lost: the solver finds the lock on chain by the id its premium named.
     let notice = swap.evm_lock_sent(block, now()).map_err(anyhow::Error::msg)?;
-    let locked: intents_protocol::Decoded<EvmLocked> = decode(&w.to_solver(&notice)?, now(), Net::Test)?;
-    deal.on_evm_locked(locked)?;
+    let _: intents_protocol::Decoded<EvmLocked> = decode(&w.to_solver(&notice)?, now(), Net::Test)?;
 
     // The solver checks it, waits for confirmations and claims: the secret goes public.
     wait("the solver's claim on Base", 60, || {

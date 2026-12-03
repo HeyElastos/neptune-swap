@@ -398,7 +398,15 @@ impl Deal {
             self.line = format!("the user's NPT lock: found {}, depth {}", check["found"], check["depth"]);
             return Ok(None);
         }
-        self.neptune_refund_ms = check["refund_after_ms"].as_u64().context("refund time")?;
+        let refund_ms = check["refund_after_ms"].as_u64().context("refund time")?;
+        // Our EVM lock refunds the gap before the user's NPT refund: never later than the quote
+        // allows (the user asks its refund time before the quote expires).
+        if self.evm_refund_after == 0 && refund_ms > (self.quote.body.expires_at + self.quote.body.neptune_lock_secs + 600) * 1000 {
+            self.stage = Stage::Failed;
+            self.line = "the user's NPT lock refunds later than quoted; nothing locked".into();
+            return Ok(None);
+        }
+        self.neptune_refund_ms = refund_ms;
         let other = self.intent.body.other_chain();
         // The refund time is fixed once: a retry after a lock that did land must find that
         // lock, never make a second one the user could also claim.
@@ -468,22 +476,33 @@ impl Deal {
         let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
         let amount = self.quote.body.want_amount.units();
         let refund_after = self.evm_refund_after;
-        // Sent once, then again only after it had time to land, replacing the one before.
+        // Sent once, then again only after it had time to land, replacing the one before; with a
+        // premium, never so late that it would land after the premium's lockBy.
         let earlier = match self.lock_sent {
             Some((at, _)) if now_secs() < at + LOCK_RESEND_SECS => {
                 self.line = "EVM lock sent; waiting for it to land".into();
                 return Ok(None);
             }
+            Some(_) if self.quote.body.premium.units() != 0 && chain_now + PREMIUM_LAND_SECS > premium_lock_by(self.intent.body.other_chain(), self.evm_refund_after) => {
+                self.line = "EVM lock sent; too late to send it again for the premium; watching for it".into();
+                return Ok(None);
+            }
             Some((_, earlier)) => earlier,
             None => None,
         };
+        // Kept before it goes out: a restart then knows a lock may be in flight.
         let sent = if token == [0; 20] {
-            c.evm.sign_replacing(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after), earlier).and_then(|signed| {
-                self.lock_sent = Some((now_secs(), Some((signed.nonce, signed.gas_price))));
-                c.evm.send_raw(&signed.raw).map(|_| ())
-            })
+            match c.evm.sign_replacing(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after), earlier) {
+                Ok(signed) => {
+                    self.lock_sent = Some((now_secs(), Some((signed.nonce, signed.gas_price))));
+                    self.save(c)?;
+                    c.evm.send_raw(&signed.raw).map(|_| ())
+                }
+                Err(e) => Err(e),
+            }
         } else {
             self.lock_sent = Some((now_secs(), None));
+            self.save(c)?;
             c.evm
                 .send(c.wallet, &token, 0, evm_htlc::approve(&HTLC_ADDRESS, amount))
                 .and_then(|_| c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::lock_token(&token, amount, &receiver, &hash_lock, refund_after)))
@@ -543,7 +562,7 @@ impl Deal {
         let chain_now = c.evm.now()?;
         let due = |at: Option<u64>| at.is_none_or(|at| now_secs() >= at + PREMIUM_RESEND_SECS);
         if premium.poster == [0; 20] {
-            if chain_now < lock_by && due(self.premium_sent) && lock_view(c.evm, &id)?.sender == [0; 20] {
+            if self.stage == Stage::AwaitEvm && chain_now < lock_by && due(self.premium_sent) && lock_view(c.evm, &id)?.sender == [0; 20] {
                 self.premium_sent = Some(now_secs());
                 self.save(c)?;
                 c.evm.broadcast(c.wallet, &HTLC_ADDRESS, self.quote.body.premium.units(), evm_htlc::post_premium(&id, lock_by))?;
@@ -560,10 +579,21 @@ impl Deal {
     /// One pass of whatever the deal waits for on chain.
     pub fn poll(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
         let now = now_secs();
-        // The premium never holds up a claim or refund: its errors only show.
-        if self.stage == Stage::AwaitEvm && self.quote.body.premium.units() != 0 {
+        // The premium never holds up a claim or refund: its errors only show. Taken back
+        // whenever it is left unbound, whatever the deal does meanwhile.
+        if matches!(self.stage, Stage::AwaitEvm | Stage::ClaimEvm | Stage::Settling) && self.solver_gives_npt() && self.quote.body.premium.units() != 0 {
             if let Err(e) = self.drive_premium(c) {
                 self.line = format!("premium: {e:#}");
+            }
+        }
+        // The user's EVM lock is looked for on chain too, by the id its terms give: a lock
+        // whose notice never comes is still claimed (never left to refund with our premium).
+        // A read that fails changes nothing: it never holds up the NPT refund.
+        if self.stage == Stage::AwaitEvm && !self.claim_sent {
+            if let Some(id) = self.user_lock_id().ok().map(|(id, _)| id).filter(|id| lock_view(c.evm, id).is_ok_and(|v| v.sender != [0; 20])) {
+                self.evm_id = Some(id);
+                self.stage = Stage::ClaimEvm;
+                self.line = "the user's EVM lock is on chain; checking".into();
             }
         }
         match self.stage {

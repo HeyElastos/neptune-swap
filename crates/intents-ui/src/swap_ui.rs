@@ -30,8 +30,10 @@ const RETRY_MS: u32 = 30_000;
 const RESEND_SECS: u64 = 120;
 /// A submitted Neptune claim or refund not seen on chain after this long is submitted again.
 const RESUBMIT_SECS: u64 = 20 * 60;
-/// Seconds before a premium post or take-back that has not landed is asked again.
+/// Seconds before a premium post that has not landed is asked again, and a take-back (never
+/// in a hurry, and a Wallet prompt each time) is asked again.
 const PREMIUM_RESEND_SECS: u64 = 10 * 60;
+const PREMIUM_BACK_SECS: u64 = 60 * 60;
 
 struct Ctx {
     token: Option<String>,
@@ -572,7 +574,8 @@ async fn post_premium(state: &Shared, swap: &mut Swap, network: &str, token: &st
     let account = account_for(state, swap)?;
     swap.premium_sent = Some(now);
     save(token, network, swap).await?;
-    evm_leg::send(ns, &account, &evm_leg::post_premium_tx(&id, swap.premium(), lock_by), token, waiting).await?;
+    // Broadcast only: whether it landed is read from the contract on the next pass.
+    evm_leg::broadcast(ns, &account, &evm_leg::post_premium_tx(&id, swap.premium(), lock_by), token, waiting, None).await.map_err(evm_leg::SendError::message)?;
     Ok(())
 }
 
@@ -582,13 +585,13 @@ async fn premium_back(state: &Shared, swap: &mut Swap, network: &str, token: &st
     let ns = namespace(swap)?;
     let (id, poster, _) = swap.premium_terms()?;
     let view = evm_leg::premium_view(ns, &id, &poster, token).await?;
-    if view.poster == [0; 20] || view.bound || view.settled || chain_now <= view.lock_by || swap.premium_back_sent.is_some_and(|at| now < at + PREMIUM_RESEND_SECS) {
+    if view.poster == [0; 20] || view.bound || view.settled || chain_now <= view.lock_by || swap.premium_back_sent.is_some_and(|at| now < at + PREMIUM_BACK_SECS) {
         return Ok(());
     }
     let account = account_for(state, swap)?;
     swap.premium_back_sent = Some(now);
     save(token, network, swap).await?;
-    evm_leg::send(ns, &account, &evm_leg::premium_back_tx(&id, &poster), token, waiting).await?;
+    evm_leg::broadcast(ns, &account, &evm_leg::premium_back_tx(&id, &poster), token, waiting, None).await.map_err(evm_leg::SendError::message)?;
     Ok(())
 }
 
@@ -687,6 +690,15 @@ async fn step(
             for m in mine {
                 if swap.on_evm_locked(m, now).is_ok() {
                     break;
+                }
+            }
+            // The trader's lock is looked for on chain too, by the id its terms give: a lock
+            // whose notice never comes is still claimed (never left to refund with the premium).
+            if swap.step == Step::AwaitEvmLock {
+                if let (Ok((id, _, _)), Ok(ns)) = (swap.premium_terms(), namespace(swap)) {
+                    if evm_leg::lock_view(ns, &id, token).await.is_ok_and(|v| v.sender != [0; 20]) {
+                        swap.found_evm_lock(&id);
+                    }
                 }
             }
             if swap.step == Step::CheckEvmLock {
@@ -1020,7 +1032,8 @@ async fn step(
             }
         }
         Step::RefundingNpt => {
-            if let (true, Some(chain_now)) = (swap.premium() != 0, chain_now) {
+            // Once the refund is under way, so a Wallet prompt never holds it up.
+            if let (true, true, Some(chain_now)) = (swap.premium() != 0, swap.submitted_at.is_some(), chain_now) {
                 if let Err(e) = premium_back(state, swap, network, token, chain_now, now, &waiting).await {
                     swap.line = format!("Premium: {e}");
                 }

@@ -20,7 +20,10 @@ it covers (its id) and a time `lockBy` by which that lock must be made.
 Everything the premium depends on happens on Base, in the same contract, so the contract
 settles it itself: a claim pays the premium back with the principal, a refund pays it to the
 lock's sender with the principal. Each premium is paid to the address that receives the
-principal in that same call, so it adds no new way for a claim or refund to fail.
+principal in that same call, and one that address will not take is owed to it instead
+(`withdrawOwed`, to any address it names), so a premium never makes a claim or refund revert.
+The extra payment does hand the call's gas to that address once: a contract there can only
+waste its own call.
 
 - Only a premium posted by the lock's receiver binds; one posted by anyone else just returns
   to its poster after `lockBy`.
@@ -43,6 +46,14 @@ solver locked NPT. Base cannot see the solver's Neptune lock, so no premium ther
 settled without trusting the solver. The solver limits that with its caps (open deals, NPT
 tied up, quotes a minute) and a short Neptune lock (about 8.5 h).
 
+## The lock is watched on chain, not only announced
+
+Before premiums, a side that made its Base lock and kept quiet about it only hurt itself.
+With a bound premium, a lock nobody claims refunds *with the premium* to its maker. So
+neither side waits for the other's `evm_locked` notice alone: each reads the lock the
+premium names, by its id, from the chain on every pass, and goes on to check and claim it as
+soon as it is there.
+
 ## The Base lock's terms are fixed in advance
 
 The poster names the lock by id, so its terms must be known before it is made. The Base lock
@@ -50,6 +61,13 @@ refunds at the Neptune refund time less the chain's gap (`other_refund_at`), rea
 Neptune lock script; sender, receiver, token, amount and hash lock come from the accepted
 quote. `lockBy` is the refund time less the chain's least lock time, so a lock made in time
 always leaves the claimer that long.
+
+That ties the Base lock's length to the Neptune lock's, so each side bounds the other's
+Neptune refund time by the quote: the solver refuses a user NPT lock that refunds later than
+the quote's expiry plus its Neptune lock time (plus 10 min); the app refuses a solver NPT lock
+that refunds later than the accept plus the quoted Neptune lock time (plus 30 min), and caps
+its own Base lock (the quoted Neptune lock time less the gap) by `MAX_OTHER_LOCK_SECS`. An
+honest quote locks Base coins up to about 5.5 hours when a swap fails (2.5 before).
 
 ## Size
 
@@ -64,19 +82,26 @@ accepting and refuses a quote that asks the user for more than `MAX_PREMIUM_WEI`
 | Posted | by the app while it waits for the solver's lock, through Wallet | by the solver once its NPT lock is asked for |
 | Checked before the Base lock | by the solver (`premium_view`): amount, `lockBy`, unbound | by the app: the same |
 | Not there in time | the solver locks nothing; the user refunds its NPT | the app locks nothing; the solver refunds its NPT |
-| Taken back when unbound | by the app while it refunds its NPT | by the solver while it waits for the user's lock |
+| Taken back when unbound | by the app while it refunds its NPT, once the refund is under way (a Wallet prompt at most hourly) | by the solver in every step until the deal ends |
 
-The solver locks only while 5 minutes are left before `lockBy`. The app locks until `lockBy`
+The solver locks (and sends a lock again) only while 5 minutes are left before `lockBy`, and
+keeps each lock it sends before sending it, so a restart never gives up a lock in flight. The app locks until `lockBy`
 itself (the chain's least lock time still left); a Wallet approval that takes long can land
 the lock after it, which leaves the premium unbound (it then goes back to its poster) and the
-swap otherwise as it was. Tested end to end both ways on the local chains
-(`crates/intents-ui/tests/swap_e2e.rs`); the payouts in every case by the contract's unit and
-invariant tests.
+swap otherwise as it was. The bound-and-claimed path is tested end to end both ways on the
+local chains (`crates/intents-ui/tests/swap_e2e.rs`); the payouts in every case (claim,
+refund, unbound, owed) by the contract's unit and invariant tests. A missing premium, a
+refund paying the sender and a take-back are not yet run end to end.
 
 ## Open
 
-- The app takes an unbound premium back only while it refunds its NPT. One left unbound
-  otherwise (a solver that locked after `lockBy`) stays in the contract until someone calls
-  `premiumBack`, which anyone may do at any time and which always pays the poster.
+- The app takes an unbound premium back only while it refunds its NPT, and only once that
+  refund was submitted. One left unbound otherwise (a solver that locked after `lockBy`, a
+  refund that settled before the take-back was approved, a lock that never reached the chain)
+  stays in the contract until someone calls `premiumBack`, which anyone may do at any time
+  and which always pays the poster.
+- Getting NPT now leaves the user's NPT claim after the reveal the protocol's least time (the
+  gap) more often than before: the reveal may come as late as the Base refund less the margin
+  in every swap, where the old shorter Base lock usually forced it earlier.
 - Only the primary Base source is read for the premium: a source that lies about it can make
   a side lock without its protection, never lose its principal.

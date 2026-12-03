@@ -111,12 +111,13 @@ contract NeptuneHtlc {
         _pay(address(0), poster, p.amount);
     }
 
-    /// @notice Pays the caller the premiums it would not take when they were paid.
-    function withdrawOwed() external {
+    /// @notice Pays the premiums owed to the caller (it would not take them when they were
+    /// paid) to `to`: a contract that refuses ETH names another address.
+    function withdrawOwed(address to) external {
         uint256 amount = owed[msg.sender];
-        if (amount == 0) revert NoSuchPremium();
+        if (amount == 0 || to == address(0)) revert NoSuchPremium();
         owed[msg.sender] = 0;
-        _pay(address(0), msg.sender, amount);
+        _pay(address(0), to, amount);
     }
 
     /// @notice Locks the ETH sent with the call.

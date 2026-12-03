@@ -31,13 +31,16 @@ use crate::evm_leg::{self, Expected, Tx};
 const NPT_LOCK_WAIT_SECS: u64 = 3 * 3600;
 /// Slack for the solver's clock when it sets its NPT refund time.
 const CLOCK_SLACK_SECS: u64 = 600;
+/// How much later than the accept the solver may set its NPT lock's refund time running: the
+/// accept's way to it, sent again while unanswered.
+const ACCEPT_DELAY_SECS: u64 = 1800;
 
 /// How long a Wallet approval may take (`evm_leg::wait_approval` waits this long). A claim is
 /// asked for only while it could still land safely after an approval this late.
 pub const APPROVAL_SECS: u64 = 600;
 
 /// The longest this app lets a quote lock the user's NPT, and its Base coins: far above what an
-/// honest quote needs (about 8.5 and 2.5 hours), far below the protocol's 48.
+/// honest quote needs (about 8.5 and 5.5 hours), far below the protocol's 48.
 pub const MAX_NPT_LOCK_SECS: u64 = 12 * 3600;
 /// The largest premium this app posts for the user (wei of Base's ETH): a quote asking more
 /// is refused (docs/premium.md).
@@ -307,7 +310,9 @@ impl Swap {
         quote.body.answers(&self.intent).map_err(|e| e.to_string())?;
         // How long the user's own coins may stay locked if the trade does not complete: never
         // longer than this app allows, whatever the protocol's limit.
-        let held = if self.gives_npt { quote.body.neptune_lock_secs } else { quote.body.other_lock_secs };
+        // Getting NPT, the user's Base lock refunds the chain's gap before the trader's NPT lock,
+        // which refunds no later than the quote says (checked when it is found).
+        let held = if self.gives_npt { quote.body.neptune_lock_secs } else { quote.body.neptune_lock_secs.saturating_sub(self.other().gap_secs()) };
         let most = if self.gives_npt { MAX_NPT_LOCK_SECS } else { MAX_OTHER_LOCK_SECS };
         if held > most {
             return Err(format!("The trader's quote would lock your coins for {} hours; this app allows {} at most.", held.div_ceil(3600), most / 3600));
@@ -502,6 +507,17 @@ impl Swap {
         Ok(())
     }
 
+    /// Gives NPT: the trader's Base lock, found on chain by the id its agreed terms give
+    /// (`premium_terms`) whether or not its notice came. A lock kept quiet would otherwise
+    /// refund to the trader, with the user's premium.
+    pub fn found_evm_lock(&mut self, id: &Word) {
+        if self.step == Step::AwaitEvmLock {
+            self.evm_id = Some(hex(id)[2..].to_string());
+            self.step = Step::CheckEvmLock;
+            self.line = "The trader's lock is on Base; checking it on the chain.".into();
+        }
+    }
+
     pub fn evm_id(&self) -> Option<Word> {
         parse_word(self.evm_id.as_deref()?)
     }
@@ -665,6 +681,14 @@ impl Swap {
             return Ok(false);
         }
         let refund_ms = reply["refund_after_ms"].as_u64().ok_or("no refund time")?;
+        // Never a lock of the user's longer than the quote: the trader's NPT refund time fixes
+        // it, and that may come no later than the quoted lock time after the accept (with slack
+        // for the accept's way to the trader).
+        let most = (self.accepted_at + self.quote()?.body.neptune_lock_secs + ACCEPT_DELAY_SECS) * 1000;
+        if refund_ms > most {
+            self.fail("The trader's NPT lock refunds later than its quote said; nothing of yours was locked. The trader's NPT goes back to it.");
+            return Ok(false);
+        }
         let refund_after = other_refund_at(self.other(), refund_ms / 1000, now)
             .map_err(|_| "Too little time is left before the trader's NPT refund: not locking.".to_string())?;
         self.neptune_refund_ms = Some(refund_ms);

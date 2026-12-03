@@ -250,7 +250,9 @@ pub struct Quote {
     pub intent: String,
     /// What the solver delivers on the intent's `want` side.
     pub want_amount: Amount,
-    /// How long the HTLC on the other chain stays claimable before it refunds.
+    /// The least time the HTLC on the other chain stays claimable: the Neptune lock must leave
+    /// it on top of the gap. (The other lock refunds at the Neptune refund less the gap,
+    /// [`other_refund_at`].)
     pub other_lock_secs: u64,
     /// How long the Neptune HTLC stays claimable before it refunds: always longer, since it is
     /// claimed last, with the preimage the first claim made public on the other chain.

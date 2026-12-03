@@ -77,6 +77,10 @@ contract RefusesEth {
         t.approve(address(htlc), amount);
         return htlc.lockToken(address(t), amount, to, h, at);
     }
+
+    function withdrawOwed(NeptuneHtlc htlc, address to) external {
+        htlc.withdrawOwed(to);
+    }
 }
 
 contract NeptuneHtlcTest {
@@ -328,6 +332,12 @@ contract NeptuneHtlcTest {
         eq(usdc.balanceOf(address(sender)), 100e6, "tokens refunded");
         eq(htlc.owed(address(sender)), 0.1 ether, "the premium is owed");
         vm.expectRevert(NeptuneHtlc.NoSuchPremium.selector);
-        htlc.withdrawOwed(); // nothing owed to the caller
+        htlc.withdrawOwed(address(this)); // nothing owed to the caller
+        address keeper = address(0x4EE9);
+        sender.withdrawOwed(htlc, keeper);
+        eq(keeper.balance, 0.1 ether, "taken to another address");
+        eq(htlc.owed(address(sender)), 0, "owed no more");
+        vm.expectRevert(NeptuneHtlc.NoSuchPremium.selector);
+        sender.withdrawOwed(htlc, keeper);
     }
 }
