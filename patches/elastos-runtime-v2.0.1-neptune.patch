@@ -1,34 +1,55 @@
 diff --git a/capsules/chain-provider/src/config.rs b/capsules/chain-provider/src/config.rs
-index d8dc0e77..04f3b282 100644
+index d8dc0e77..fa4a4c3e 100644
 --- a/capsules/chain-provider/src/config.rs
 +++ b/capsules/chain-provider/src/config.rs
-@@ -68,6 +68,24 @@ pub(super) fn default_networks() -> Vec<ChainNetwork> {
+@@ -68,6 +68,45 @@ pub(super) fn default_networks() -> Vec<ChainNetwork> {
      ]
  }
  
 +/// A second, independent source for an EVM network, when one is configured
 +/// (`BASE_SECOND_RPC_URL`): the same chain under `<id>-second`, which an app reads to check
 +/// what the first source says before it acts (a lock, a reveal, a refund).
++///
++/// It is held to the same URL rule as any network, and must be another host than the first
++/// source (a loopback test chain excepted): a source that is the first one again would make
++/// every check of the two hold by itself. One that fails is left out, with the reason on
++/// stderr, and an app that needs it then refuses to start a swap.
 +pub(super) fn with_second_sources(mut networks: Vec<ChainNetwork>) -> Vec<ChainNetwork> {
-+    if let Ok(url) = env::var("BASE_SECOND_RPC_URL") {
-+        if let Some(base) = networks.iter().find(|n| n.id == "base-mainnet").cloned() {
-+            networks.push(ChainNetwork {
-+                id: "base-mainnet-second".to_string(),
-+                display_name: "Base (second source)".to_string(),
-+                provider: "Base (second source)".to_string(),
-+                rpc_url: url,
-+                ..base
-+            });
-+        }
++    let Ok(url) = env::var("BASE_SECOND_RPC_URL") else { return networks };
++    if networks.iter().any(|n| n.id == "base-mainnet-second") {
++        return networks;
++    }
++    let Some(base) = networks.iter().find(|n| n.id == "base-mainnet").cloned() else { return networks };
++    let second = ChainNetwork {
++        id: "base-mainnet-second".to_string(),
++        display_name: "Base (second source)".to_string(),
++        provider: "Base (second source)".to_string(),
++        rpc_url: url,
++        ..base.clone()
++    };
++    match second_source_ok(&base, &second) {
++        Ok(()) => networks.push(second),
++        Err(why) => eprintln!("BASE_SECOND_RPC_URL left out: {why}"),
 +    }
 +    networks
++}
++
++pub(super) fn second_source_ok(first: &ChainNetwork, second: &ChainNetwork) -> Result<(), String> {
++    validate_rpc_url(second)?;
++    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
++    let (a, b) = (host(&first.rpc_url), host(&second.rpc_url));
++    let loopback = |h: &Option<String>| matches!(h.as_deref(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"));
++    if b.is_none() || (a == b && !loopback(&b)) {
++        return Err("it must be another host than the first source".to_string());
++    }
++    Ok(())
 +}
 +
  pub(super) fn validate_networks(networks: &[ChainNetwork]) -> Result<(), String> {
      if networks.is_empty() {
          return Err("at least one network is required".to_string());
 diff --git a/capsules/chain-provider/src/main.rs b/capsules/chain-provider/src/main.rs
-index 1edae0f1..3c082c9c 100644
+index 1edae0f1..4efcad70 100644
 --- a/capsules/chain-provider/src/main.rs
 +++ b/capsules/chain-provider/src/main.rs
 @@ -83,7 +83,7 @@ impl ChainProvider {
@@ -61,7 +82,7 @@ index 1edae0f1..3c082c9c 100644
                          "protected-content sources require protected_content_network",
                      );
                  }
-+                let networks = if networks.iter().any(|n| n.id.ends_with("-second")) { networks } else { with_second_sources(networks) };
++                let networks = with_second_sources(networks);
                  (Some(networks), None)
              } else if let Some(network) = configured_protected_content_network {
                  if next_runtime_issuer.is_none() {
@@ -130,7 +151,7 @@ index 9fdb61b5..e76fcb4d 100644
      BroadcastTransaction {
          network: String,
 diff --git a/capsules/chain-provider/src/tests.rs b/capsules/chain-provider/src/tests.rs
-index b88d5c2c..eacf4f8a 100644
+index b88d5c2c..e9c6ffcd 100644
 --- a/capsules/chain-provider/src/tests.rs
 +++ b/capsules/chain-provider/src/tests.rs
 @@ -1635,6 +1635,7 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
@@ -193,6 +214,21 @@ index b88d5c2c..eacf4f8a 100644
      });
  
      assert_eq!(error_code(response), "invalid_data");
+@@ -5286,3 +5325,14 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
+         other => panic!("expected pinned corroboration to succeed, got {other:?}"),
+     }
+ }
++
++#[test]
++fn a_second_source_must_be_another_host_and_a_valid_url() {
++    let base = default_networks().into_iter().find(|n| n.id == "base-mainnet").unwrap();
++    let with = |url: &str| ChainNetwork { id: "base-mainnet-second".into(), rpc_url: url.into(), ..base.clone() };
++    assert!(second_source_ok(&base, &with(&base.rpc_url)).is_err(), "the first source again");
++    assert!(second_source_ok(&base, &with("http://rpc.example.org")).is_err(), "plain http");
++    assert!(second_source_ok(&base, &with("https://rpc.example.org")).is_ok());
++    let local = ChainNetwork { rpc_url: "http://127.0.0.1:8545".into(), ..base.clone() };
++    assert!(second_source_ok(&local, &with("http://127.0.0.1:8545")).is_ok(), "a loopback test chain");
++}
 diff --git a/capsules/chain-provider/src/validation.rs b/capsules/chain-provider/src/validation.rs
 index 43e2e703..c607c589 100644
 --- a/capsules/chain-provider/src/validation.rs
