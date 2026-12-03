@@ -444,7 +444,21 @@ impl Provider {
                 Ok(reply)
             }),
             Request::JobStatus { network, job } => self.wallet(&network, |w, n| w.wallets.send_status(&n.id, n.chain, &job)),
-            Request::SwapSave { network, id, record } => self.wallet(&network, |w, n| w.wallets.swap_save(&n.id, &id, record.clone())),
+            Request::SwapSave { network, id, record } => self.wallet(&network, |w, n| {
+                // An app's open swap is marked finished only once its money is settled on chain:
+                // a page holding the launch token cannot make the app stop driving it.
+                let ends = matches!(record["step"].as_str(), Some("done" | "failed"));
+                let old = w.wallets.swap_record(&n.id, &id)?;
+                if let Some(old) = old.filter(|o| ends && o["gives_npt"].is_boolean() && !matches!(o["step"].as_str(), Some("done" | "failed"))) {
+                    let sources: Vec<wallet::HttpBase> = w.base_rpc.iter().map(|u| wallet::HttpBase(u.clone())).collect();
+                    let bases: Vec<&dyn wallet::Base> = sources.iter().map(|b| b as &dyn wallet::Base).collect();
+                    anyhow::ensure!(
+                        w.wallets.ending_settled(&n.id, n.chain, &old, &HttpNode(n.rpc.clone()), &bases)?,
+                        "this swap's money is not settled on chain yet; it cannot be marked finished"
+                    );
+                }
+                w.wallets.swap_save(&n.id, &id, record.clone())
+            }),
             Request::SwapList { network } => self.wallet(&network, |w, n| w.wallets.swap_list(&n.id)),
             Request::HtlcStatus { network, swap_id, note, from_height } => self.wallet(&network, |w, n| {
                 w.wallets.htlc_status(&n.id, swap_id.as_deref(), note, from_height, &HttpNode(n.rpc.clone()))

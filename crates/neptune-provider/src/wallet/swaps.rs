@@ -169,6 +169,12 @@ pub(crate) const SWAP_INDEX_MAX: u64 = 1 << 31;
 const SPENDS_KEPT: usize = 1000;
 
 impl Wallets {
+    /// This wallet's lock `swap_id`, if it made one: whether it is known never to have been
+    /// sent, and the coins it spends.
+    pub(crate) fn lock_record(&self, network_id: &str, swap_id: &str) -> Result<Option<(bool, Vec<String>)>> {
+        Ok(self.book_if_any(network_id)?.and_then(|b| b.locks.into_iter().find(|l| l.id == swap_id)).map(|l| (l.never_sent, l.inputs)))
+    }
+
     fn book(&self, network_id: &str) -> Result<Book> {
         self.book_if_any(network_id)?.ok_or_else(|| NoSwapFile.into())
     }
@@ -994,9 +1000,11 @@ mod tests {
     #[test]
     fn a_lock_whose_job_was_lost_in_a_restart_is_made_again() {
         let node = ChainNode::new();
-        // Enough blocks first that the coin lands past the first batch of 8 AOCL leaves, which
-        // the lowered barrier (index 0) would still make lustrate.
-        node.mine(8);
+        // The coin lands past the first 2,048 AOCL leaves: a coin whose filter indices stay below
+        // the window size (2^20) has a lowest possible leaf of 0, which the lowered barrier
+        // (index 0) would still make lustrate.
+        node.mine(2);
+        node.block_with((0..2_100).map(|_| AdditionRecord::new(rand::random())).collect(), vec![]);
         node.pay(&[(&crate::wallet::test_chain::first_key(), 3)]);
         node.mine(1);
         node.lift_barrier();
@@ -1019,6 +1027,36 @@ mod tests {
         assert_ne!(again["existing"], true, "a lock never sent is made again: {again}");
         let book = wallets.book(NET).unwrap();
         assert_eq!(book.locks.iter().filter(|l| l.id == id).count(), 1, "one lock, the same one");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A swap whose own NPT lock is out and unspent is not marked finished; one whose lock never
+    /// went out is (NS-a908f0-18).
+    #[test]
+    fn a_swap_with_its_lock_out_is_not_marked_finished() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let dir = root("ending");
+        let wallets = Wallets::new(Some(dir.clone()));
+        wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+        wallets.new_book(NET).unwrap();
+        let wallet = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let (secret, hash_lock) = new_secret();
+        let out = note(&wallet, &wallet.swap_lock(5).to_hex(), &hash_lock);
+        let lock = |never_sent| Lock {
+            id: "ab".repeat(8), secret: hex(&secret), note: out.clone(), refund_index: 0, sent_at_height: 2,
+            located: None, inputs: vec!["00".repeat(40)], cancel_sent_ms: None, job: None, sent: true, never_sent,
+        };
+        let record = json!({ "gives_npt": true, "swap_id": "ab".repeat(8), "step": "refunding_npt" });
+        let mut book = wallets.book(NET).unwrap();
+        book.locks = vec![lock(false)];
+        wallets.save_book(NET, &book).unwrap();
+        node.block_with(vec![out.addition_record()], vec![]);
+        node.mine(3);
+        assert!(!wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap(), "its lock is on chain, unspent");
+        book.locks = vec![lock(true)];
+        wallets.save_book(NET, &book).unwrap();
+        assert!(wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap(), "never sent: nothing at stake");
         fs::remove_dir_all(dir).unwrap();
     }
 

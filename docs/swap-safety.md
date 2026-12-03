@@ -198,8 +198,16 @@ time. A lock is made only for a prepared swap: asked again, it is the same lock,
 approval never makes a second. The swap journal is written without one, but the provider
 refuses a write that would undo what a swap committed to (its terms and keys, a lock asked
 for or sent and the times it rests on, a secret revealed, the lock it was revealed against).
-**Open:** a page holding the launch token can still mark an open swap finished, after which
-the app stops driving it; the journal cannot tell that from a real ending.
+An open swap is marked finished only once its money is settled on chain, which the provider
+checks itself: giving NPT, its own lock never went out, is spent three blocks deep, or has an
+input spent back that deep; getting NPT, no Base lock of the user's went out (or none was
+found), its NPT claim is three deep, or a Base source shows its Base lock spent, or absent past
+its refund time. A page holding the launch token cannot make the app stop driving a swap that
+holds money.
+
+Claims, refunds, spends back and the lock watch stay without a prompt of their own, by
+design: each only pays this wallet (fees capped at 0.5 NPT), and a prompt would stop the
+wallet claiming for a closed page (the watch).
 
 ## 10. ELA on the Elastos main chain
 

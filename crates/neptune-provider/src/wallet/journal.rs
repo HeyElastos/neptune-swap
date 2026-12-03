@@ -49,6 +49,11 @@ impl Wallets {
         Ok(json!({ "saved": id }))
     }
 
+    /// The record kept under `id`, if any.
+    pub(crate) fn swap_record(&self, network_id: &str, id: &str) -> Result<Option<Value>> {
+        Ok(self.journal(network_id)?.get(id).cloned())
+    }
+
     pub fn swap_list(&self, network_id: &str) -> Result<Value> {
         Ok(json!({ "swaps": self.journal(network_id)? }))
     }
@@ -90,4 +95,134 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
         ensure!(new["recovered"]["lock"] == old["recovered"]["lock"], "a found lock cannot change");
     }
     Ok(())
+}
+
+impl Wallets {
+    /// Whether the money of an app's open swap `old` (a record with `gives_npt`) is settled on
+    /// chain, so the swap may be marked finished: what a page holding the launch token cannot
+    /// fake (the review's NS-a908f0-18). Giving NPT: its own lock never went out, or is spent
+    /// three blocks deep, or one of its inputs is spent back that deep. Getting NPT: no Base lock
+    /// of the user's went out (or none was found), or its NPT claim is three deep, or its Base
+    /// lock is spent (refunded, or claimed by the trader) on a Base source.
+    pub(crate) fn ending_settled(&self, network_id: &str, network: super::Network, old: &Value, node: &dyn super::Node, bases: &[&dyn super::Base]) -> Result<bool> {
+        let settled = |spent: &Value| spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH;
+        if old["gives_npt"] == true {
+            let Some(swap_id) = old["swap_id"].as_str() else { return Ok(true) };
+            let Some((never_sent, inputs)) = self.lock_record(network_id, swap_id)? else { return Ok(true) };
+            if never_sent || settled(&self.htlc_spent(network_id, Some(swap_id), None, 0, node)?) {
+                return Ok(true);
+            }
+            let tip = super::view::tip_now(node)?;
+            let wallet = self.load(network_id, network)?;
+            let spent_back = wallet.iter().flat_map(|w| w.state().coins.iter()).any(|c| {
+                inputs.contains(&c.index_set_hash.to_hex())
+                    && c.spent_height.is_some_and(|h| tip.height.saturating_sub(h) + 1 >= intents_protocol::NPT_SETTLED_DEPTH)
+            });
+            return Ok(spent_back);
+        }
+        if old["lock_broadcast"] != true || old["lock_absent"] == true {
+            return Ok(true);
+        }
+        let note: light_core::swap::HtlcNote = serde_json::from_value(old["note"].clone())?;
+        let claim = self.htlc_spent(network_id, None, Some(note), old["from_height"].as_u64().unwrap_or(0), node)?;
+        if settled(&claim) && claim["by_claim"] == true {
+            return Ok(true);
+        }
+        let Some(id) = old["evm_id"].as_str().and_then(evm_htlc::parse_word) else { return Ok(false) };
+        let refund_after = old["evm_refund_after"].as_u64().unwrap_or(u64::MAX);
+        let read = |base: &dyn super::Base, data: Vec<u8>| -> Option<Vec<u8>> {
+            let call = json!([{ "to": evm_htlc::hex(&evm_htlc::HTLC_ADDRESS), "data": evm_htlc::hex(&data) }, "latest"]);
+            base.call("eth_call", call).ok()?.as_str().and_then(evm_htlc::parse_hex)
+        };
+        // Spent (refunded, or claimed by the trader); or never made and now never can be (absent
+        // with Base's clock past its refund time: the contract takes no lock after it).
+        Ok(bases.iter().any(|base| {
+            let lock = read(*base, evm_htlc::locks(&id)).and_then(|r| evm_htlc::decode_lock(&r));
+            let now = read(*base, evm_htlc::chain_time()).and_then(|r| evm_htlc::decode_chain_time(&r));
+            match (lock, now) {
+                (Some(lock), _) if lock.spent => true,
+                (Some(lock), Some(now)) => lock.sender == [0; 20] && now >= refund_after,
+                _ => false,
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::test_chain::{ChainNode, NETWORK, PHRASE};
+
+    const NET: &str = "neptune-regtest";
+
+    /// A Base source answering `locks(id)` with one lock state and `chainTime()` with a time.
+    struct Base1 {
+        sender: u8,
+        spent: bool,
+        now: u64,
+    }
+
+    impl super::super::Base for Base1 {
+        fn call(&self, _method: &str, params: Value) -> Result<Value> {
+            let data = params[0]["data"].as_str().unwrap();
+            if data.starts_with(&evm_htlc::hex(&evm_htlc::chain_time())) {
+                return Ok(json!(format!("0x{:064x}", self.now)));
+            }
+            let mut ret = vec![0u8; 7 * 32];
+            ret[31] = self.sender;
+            ret[32 + 31] = 1;
+            ret[4 * 32 + 31] = u8::from(self.spent);
+            ret[5 * 32 + 31] = 1;
+            Ok(json!(evm_htlc::hex(&ret)))
+        }
+    }
+
+    #[test]
+    fn an_open_swap_is_marked_finished_only_once_its_money_is_settled() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let root = std::env::temp_dir().join(format!("ending-{}-{}", std::process::id(), rand::random::<u32>()));
+        let wallets = Wallets::new(Some(root.clone()));
+        wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+        wallets.new_book(NET).unwrap();
+        let none: &[&dyn super::super::Base] = &[];
+        // Giving NPT: no lock made for the swap (or none asked): nothing at stake.
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true, "swap_id": "aa11" }), &node, none).unwrap());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true }), &node, none).unwrap());
+        // Getting NPT with no Base lock of the user's sent, or one that was not found: settled.
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": false }), &node, none).unwrap());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": true, "lock_absent": true }), &node, none).unwrap());
+        // A Base lock sent: settled only once a Base source shows it spent, or absent past its
+        // refund time; an NPT note that is not on chain is no claim.
+        let wallet = light_core::LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let (_, hash_lock) = light_core::swap::new_secret();
+        let mut note = light_core::swap::HtlcNote {
+            hash_lock: light_core::swap::hex(&hash_lock),
+            refund_after_ms: 1_900_000_000_000,
+            claim_lock: wallet.swap_lock(1).to_hex(),
+            refund_lock: wallet.swap_lock(0).to_hex(),
+            amount: "5".into(),
+            utxo: light_core::neptune_consensus::transaction::utxo::Utxo::new_native_currency(
+                Default::default(),
+                light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount::coins(5),
+            ),
+            sender_randomness: rand::random(),
+            receiver_preimage: rand::random(),
+        };
+        note.utxo = light_core::neptune_consensus::transaction::utxo::Utxo::new_native_currency(
+            note.htlc().unwrap().program().hash(),
+            light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount::coins(5),
+        );
+        let sent = json!({ "gives_npt": false, "lock_broadcast": true, "note": note, "from_height": 1, "evm_id": evm_htlc::hex(&[7; 32]), "evm_refund_after": 1_000 });
+        let open = Base1 { sender: 5, spent: false, now: 2_000 };
+        let spent = Base1 { sender: 5, spent: true, now: 500 };
+        let absent_early = Base1 { sender: 0, spent: false, now: 999 };
+        let absent_late = Base1 { sender: 0, spent: false, now: 1_000 };
+        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, &[&open]).unwrap(), "a Base lock still out");
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&spent]).unwrap());
+        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_early]).unwrap(), "absent, but it may still land");
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_late]).unwrap());
+        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, none).unwrap(), "no Base source: not shown settled");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
