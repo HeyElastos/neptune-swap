@@ -374,3 +374,14 @@ fn the_note_key_comes_from_the_npt_receiver_alone_and_old_records_still_read() {
     let old: Accept = serde_json::from_value(stored).unwrap();
     assert_eq!(old.note_key, None);
 }
+
+#[test]
+fn a_neptune_key_must_be_a_digest() {
+    let intent = intent_for_npt();
+    let quote = quote_for(&intent);
+    let mut accept = accept_for(&intent, &quote);
+    check(&intent, &quote, &accept, 1, NOW).unwrap();
+    // The last element at the field's prime (little-endian bytes): no digest.
+    accept.claim_key = format!("{}{}", &accept.claim_key[..64], "01000000ffffffff");
+    assert!(check(&intent, &quote, &accept, 1, NOW).is_err());
+}

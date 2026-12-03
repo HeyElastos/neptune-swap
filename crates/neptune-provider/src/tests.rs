@@ -152,3 +152,12 @@ fn a_remote_node_starts_no_swap() {
     let status = call(&mut provider, json!({ "op": "htlc_status", "network": "neptune-regtest", "swap_id": "aa" }));
     assert_ne!(status["code"], "remote_node", "{status}");
 }
+
+#[test]
+fn a_key_given_twice_is_refused() {
+    let mut provider = Provider::default();
+    let (line, _) = provider.handle_line(r#"{"op":"status","op":"status"}"#);
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert!(reply.to_string().contains("twice"), "{reply}");
+}

@@ -540,12 +540,50 @@ fn chain_height(rpc: &str) -> Result<u64, (&'static str, String)> {
 }
 
 fn decode(line: &str) -> Result<Request, String> {
+    // A key given twice is refused, never read as its last value.
+    serde_json::from_str::<NoRepeatedKeys>(line).map_err(|e| e.to_string())?;
     let mut value: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let object = value.as_object_mut().ok_or("request must be a JSON object")?;
     // The Runtime has already checked the caller's capability for this op; the
     // read operations here need nothing else from its invocation envelope.
     object.remove(RUNTIME_INVOCATION_FIELD);
     serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Reads any JSON and fails on an object with a key twice, at any depth.
+struct NoRepeatedKeys;
+
+impl<'de> serde::Deserialize<'de> for NoRepeatedKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = NoRepeatedKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<NoRepeatedKeys, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("the key {key:?} is given twice")));
+                    }
+                    map.next_value::<NoRepeatedKeys>()?;
+                }
+                Ok(NoRepeatedKeys)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<NoRepeatedKeys, A::Error> {
+                while seq.next_element::<NoRepeatedKeys>()?.is_some() {}
+                Ok(NoRepeatedKeys)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+            fn visit_i64<E>(self, _: i64) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+            fn visit_u64<E>(self, _: u64) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+            fn visit_f64<E>(self, _: f64) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+            fn visit_str<E>(self, _: &str) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+            fn visit_unit<E>(self) -> Result<NoRepeatedKeys, E> { Ok(NoRepeatedKeys) }
+        }
+        d.deserialize_any(Visit)
+    }
 }
 
 fn ok(data: Option<Value>) -> Value {

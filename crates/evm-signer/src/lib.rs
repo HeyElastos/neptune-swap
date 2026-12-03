@@ -100,7 +100,7 @@ impl Node {
     }
 
     pub fn chain_id(&self) -> Result<u64> {
-        quantity(&self.call("eth_chainId", json!([]))?).map(|n| n as u64)
+        u64::try_from(quantity(&self.call("eth_chainId", json!([]))?)?).context("a chain id out of range")
     }
 
     pub fn balance(&self, who: &Address) -> Result<u128> {
@@ -108,13 +108,18 @@ impl Node {
     }
 
     pub fn block_number(&self) -> Result<u64> {
-        quantity(&self.call("eth_blockNumber", json!([]))?).map(|n| n as u64)
+        let n = quantity(&self.call("eth_blockNumber", json!([]))?)?;
+        // Far above any chain's height: a number past it is the endpoint's error, refused.
+        anyhow::ensure!(n < 1 << 40, "the endpoint gave an implausible block number");
+        Ok(n as u64)
     }
 
     /// The latest block's timestamp (seconds): the clock HTLC refunds use.
     pub fn now(&self) -> Result<u64> {
         let block = self.call("eth_getBlockByNumber", json!(["latest", false]))?;
-        quantity(&block["timestamp"]).map(|n| n as u64)
+        let t = quantity(&block["timestamp"])?;
+        anyhow::ensure!(t < 1 << 40, "the endpoint gave an implausible block time");
+        Ok(t as u64)
     }
 
     /// Signs and sends a call; returns the transaction hash after the receipt
@@ -137,10 +142,11 @@ impl Node {
     /// is sent (so a caller can keep it first).
     pub fn sign(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<(Vec<u8>, String)> {
         let from = hex(&wallet.address);
-        let nonce = quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)? as u64;
+        let nonce = u64::try_from(quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)?).context("a nonce out of range")?;
         let gas_price = quantity(&self.call("eth_gasPrice", json!([]))?)?;
         let estimate = json!([{ "from": from, "to": hex(to), "value": format!("0x{value:x}"), "data": hex(&data) }]);
-        let gas = quantity(&self.call("eth_estimateGas", estimate)?)? as u64;
+        let gas = u64::try_from(quantity(&self.call("eth_estimateGas", estimate)?)?).context("a gas estimate out of range")?;
+        anyhow::ensure!(gas <= 30_000_000, "the endpoint gave an implausible gas estimate");
         let raw = wallet.sign_legacy(&Legacy { nonce, gas_price, gas: gas + gas / 5, to: *to, value, data, chain_id: self.chain_id()? })?;
         let hash = hex(&evm_htlc::keccak(&raw));
         Ok((raw, hash))

@@ -508,7 +508,20 @@ fn check_note_key(note_key: &Option<String>, sender_receives_npt: bool) -> Resul
 }
 
 fn check_key(field: &'static str, key: &str, chain: Chain) -> Result<(), Error> {
-    check_hex(field, key, chain.key_hex_len())
+    check_hex(field, key, chain.key_hex_len())?;
+    // A Neptune key is a digest: five field elements, each 8 little-endian bytes below the
+    // field's prime. Anything else could never be locked to.
+    if chain == Chain::Neptune {
+        const P: u64 = 0xFFFF_FFFF_0000_0001;
+        let canonical = key.as_bytes().chunks(16).all(|chunk| {
+            let text = std::str::from_utf8(chunk).unwrap_or_default();
+            u64::from_str_radix(text, 16).map(|v| v.swap_bytes() < P).unwrap_or(false)
+        });
+        if !canonical {
+            return Err(Error::invalid(field, "not a Neptune digest"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_version(v: u16) -> Result<(), Error> {

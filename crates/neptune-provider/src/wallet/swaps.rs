@@ -137,6 +137,13 @@ struct Prepared {
 /// by then, and a secret with no lock guards nothing (a late `htlc_lock` fails, locking nothing).
 const PREPARED_MS: u64 = 24 * 3600 * 1000;
 
+/// Prepared secrets kept at most.
+const PREPARED_KEPT: usize = 1000;
+
+/// Swap-key indices stay below this: far above any wallet's count, and every derived key's
+/// height stays inside the field.
+pub(crate) const SWAP_INDEX_MAX: u64 = 1 << 31;
+
 /// Spend outputs kept (each claim or refund, resubmitted ones too, adds one); the oldest go.
 const SPENDS_KEPT: usize = 1000;
 
@@ -195,6 +202,8 @@ impl Wallets {
         let mut book = self.book(network_id)?;
         book.prepared.retain(|p| now_ms.saturating_sub(p.made_ms) < PREPARED_MS);
         book.prepared.push(Prepared { id: id.clone(), secret: hex(&secret), made_ms: now_ms });
+        // A bounded count, the oldest dropped first.
+        book.prepared.drain(..book.prepared.len().saturating_sub(PREPARED_KEPT));
         self.save_book(network_id, &book)?;
         Ok(json!({ "swap_id": id, "hash_lock": hex(&hash_lock) }))
     }
@@ -397,6 +406,7 @@ impl Wallets {
         node: &dyn Node,
         proving: Proving,
     ) -> Result<Value> {
+        ensure!(claim_index < SWAP_INDEX_MAX, "a swap key index is below 2^31");
         let preimage: [u8; 32] = hex_bytes(preimage)?.try_into().map_err(|_| anyhow::anyhow!("the secret is 32 bytes"))?;
         // From the seed alone when the state does not read (never saved then).
         let (mut wallet, saveable) = self.spend_wallet(network_id, network)?;
@@ -588,6 +598,7 @@ impl Wallets {
         min_depth: u64,
         node: &dyn Node,
     ) -> Result<Value> {
+        ensure!(claim_index < SWAP_INDEX_MAX, "a swap key index is below 2^31");
         let wallet = self.load(network_id, network)?.context("no wallet")?;
         note.check()?;
         ensure!(note.hash_lock.eq_ignore_ascii_case(hash_lock.trim()), "the lock is under another secret");

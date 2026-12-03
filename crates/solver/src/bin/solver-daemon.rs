@@ -253,7 +253,9 @@ fn main() -> Result<()> {
             }
         }
         deals.retain(|digest, deal| {
-            let done = matches!(deal.stage, Stage::Done | Stage::Failed);
+            // Forgotten only once its finished record is kept: else saved again next pass.
+            let kept = serde_json::to_value(&*deal).ok().is_some_and(|r| saved.get(digest) == Some(&r));
+            let done = matches!(deal.stage, Stage::Done | Stage::Failed) && kept;
             if done {
                 saved.remove(digest);
                 finished.insert(digest.clone(), deal.intent_expires_at());
@@ -340,7 +342,12 @@ fn handle(
         return Ok(());
     }
     if let Ok(accept) = decode::<Accept>(plain, now, net) {
-        let deal = deals.values_mut().find(|d| d.user == accept.signer.to_string()).context("an accept for no deal")?;
+        let user = accept.signer.to_string();
+        // The cap counts accepted deals: an accept that would pass it is refused before
+        // anything is locked.
+        let others: u128 = deals.values().filter(|d| d.user != user).map(Deal::npt_exposure).sum();
+        let deal = deals.values_mut().find(|d| d.user == user).context("an accept for no deal")?;
+        anyhow::ensure!(others + deal.npt_at_stake() <= NPT_EXPOSURE_MAX, "NPT tied up in open deals is at its cap; not taking this accept");
         if let Some(bytes) = deal.on_accept(accept, key, net, chains)? {
             send_to(carrier, topic, &deal.user.clone(), &bytes);
         }

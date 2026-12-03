@@ -146,6 +146,8 @@ impl Deal {
         let i = &intent.body;
         let other = i.other_chain();
         ensure!(other.is_evm(), "this solver trades EVM assets only");
+        // Only the chain its endpoint is: a quote for another chain could never be watched.
+        ensure!(endpoint_chain(c.evm.chain_id()?) == Some(other), "this solver's endpoint is not on {other:?}; not quoting");
         let solver_gives_npt = i.want.is_npt();
         // One note key for all the solver's swaps: the NPT lock carries its note sealed to it.
         let key_info = c.neptune.call("htlc_claim_lock", json!({ "one_key": true }))?;
@@ -208,9 +210,15 @@ impl Deal {
 
     /// NPT this deal has locked, or will lock on accept, from the solver's wallet (smallest
     /// units): counted against the solver's cap on NPT tied up at once.
+    /// Counted from the accept: a quote nobody accepted ties nothing up.
     pub fn npt_exposure(&self) -> u128 {
-        let open = !matches!(self.stage, Stage::Done | Stage::Failed);
-        if open && self.solver_gives_npt() { self.quote.body.want_amount.units() } else { 0 }
+        let open = !matches!(self.stage, Stage::Quoted | Stage::Done | Stage::Failed);
+        if open { self.npt_at_stake() } else { 0 }
+    }
+
+    /// NPT the solver locks once this deal is accepted (smallest units).
+    pub fn npt_at_stake(&self) -> u128 {
+        if self.solver_gives_npt() { self.quote.body.want_amount.units() } else { 0 }
     }
 
     /// Whether this deal's next step claims or refunds (served first in each pass).
@@ -749,6 +757,15 @@ impl Deal {
     /// Whether a log in block `at` has the other chain's confirmations under it.
     fn deep(&self, c: &Chains, at: u64) -> Result<bool> {
         Ok(c.evm.block_number()?.saturating_sub(at) + 1 >= self.intent.body.other_chain().confirmations())
+    }
+}
+
+/// The chain an EVM endpoint is on, by its chain id (31337: a local chain standing in for Base).
+pub fn endpoint_chain(chain_id: u64) -> Option<Chain> {
+    match chain_id {
+        8453 | 31337 => Some(Chain::Base),
+        1 => Some(Chain::Ethereum),
+        _ => None,
     }
 }
 
