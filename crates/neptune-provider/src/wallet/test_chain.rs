@@ -107,6 +107,13 @@ impl ChainNode {
         chain.push(block);
     }
 
+    /// Mines one block holding `outputs` and `announcements` (a transaction's, say a lock's).
+    pub fn block_with(&self, outputs: Vec<AdditionRecord>, announcements: Vec<Announcement>) {
+        let mut chain = self.chain.lock().unwrap();
+        let block = block_after(chain.last().unwrap(), outputs, announcements);
+        chain.push(block);
+    }
+
     /// Drops every block above `height`: the next blocks mined replace them.
     pub fn cut_to(&self, height: u64) {
         self.chain.lock().unwrap().truncate(height as usize + 1);

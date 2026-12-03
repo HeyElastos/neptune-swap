@@ -141,7 +141,8 @@ impl Deal {
         let other = i.other_chain();
         ensure!(other.is_evm(), "this solver trades EVM assets only");
         let solver_gives_npt = i.want.is_npt();
-        let key_info = c.neptune.call("htlc_claim_lock", json!({}))?;
+        // One note key for all the solver's swaps: the NPT lock carries its note sealed to it.
+        let key_info = c.neptune.call("htlc_claim_lock", json!({ "one_key": true }))?;
         let neptune_key = key_info["claim_lock"].as_str().context("swap key")?.to_string();
         let claim_index = key_info["index"].as_u64().context("swap key index")?;
         let (hash_lock, swap_id) = if solver_gives_npt {
@@ -165,6 +166,9 @@ impl Deal {
             claim_key,
             refund_key,
             expires_at: now_secs() + QUOTE_SECS,
+            // Named when the solver receives NPT.
+            note_key: (!solver_gives_npt).then(|| key_info["note_key"].as_str().map(str::to_string)).flatten(),
+            note_index: (!solver_gives_npt).then_some(claim_index),
         };
         let (quote, bytes) = sign(&body, key, net)?;
         quote.body.answers(&intent)?;
@@ -290,6 +294,8 @@ impl Deal {
                 "claim_lock": self.accept()?.body.claim_key,
                 "refund_after_ms": self.neptune_refund_ms,
                 "swap_id": self.swap_id,
+                // The lock carries its note sealed to the user's note key.
+                "note_key": self.accept()?.body.note_key,
             }),
         )?;
         self.note = Some(locked["note"].clone());
@@ -768,6 +774,8 @@ mod tests {
             claim_key: "33".repeat(40),
             refund_key: "44".repeat(20),
             expires_at: 2_000_000_000,
+            note_key: Some("5e".repeat(32)),
+            note_index: Some(3),
         };
         Deal {
             stage: Stage::AwaitClaim,

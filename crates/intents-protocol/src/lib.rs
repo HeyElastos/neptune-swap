@@ -40,6 +40,7 @@
 mod canonical;
 mod did;
 mod error;
+pub mod lock_note;
 mod message;
 mod offer;
 mod seal;
@@ -58,7 +59,7 @@ pub use offer::{mul_div, Offer, DEALS_TOPIC_MAIN, DEALS_TOPIC_TEST, OFFERS_TOPIC
 pub use seal::{open, seal, MAX_SEALED_BYTES};
 
 /// The protocol version every message carries in its `v` field.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Largest encoded envelope a peer accepts. Anything larger is dropped unread.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;

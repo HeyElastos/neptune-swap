@@ -155,3 +155,25 @@ fn each_claim_or_refund_pays_a_key_of_its_own() {
     assert_eq!(receiver.spend_key_index(key(&first)), a, "a rebuilt spend pays its first key");
     assert_eq!(receiver.state().next_change, 2, "ordinary change never takes them again");
 }
+
+#[test]
+fn lock_records_ride_in_announcements_and_their_keys_come_from_the_seed() {
+    use crate::swap::{record_announcement, record_bytes, ONE_NOTE_KEY};
+    for len in [0usize, 1, 6, 7, 8, 500] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 255) as u8).collect();
+        let a = record_announcement(&bytes);
+        assert_eq!(a.message.len(), 3 + len.div_ceil(7));
+        assert_eq!(record_bytes(&a), Some(bytes), "{len} bytes");
+    }
+    let mut cut = record_announcement(&[1; 20]);
+    cut.message.pop();
+    assert_eq!(record_bytes(&cut), None, "a record cut short is none");
+    // The same seed gives the same keys, and every key is its own.
+    let (a, b) = (wallet(PHRASE), wallet(PHRASE));
+    assert_eq!(a.record_key(), b.record_key());
+    assert_eq!(a.note_key_secret(3), b.note_key_secret(3));
+    let keys = [a.record_key(), a.note_key_secret(0), a.note_key_secret(1), a.note_key_secret(ONE_NOTE_KEY), a.solver_key_seed(), other().record_key()];
+    for (i, x) in keys.iter().enumerate() {
+        assert!(keys[i + 1..].iter().all(|y| y != x), "key {i} repeats");
+    }
+}

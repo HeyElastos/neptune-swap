@@ -9,7 +9,8 @@ use std::fs;
 use anyhow::{bail, ensure, Context, Result};
 use light_core::neptune_primitives::network::Network;
 use light_core::rpc;
-use light_core::swap::{hex, hex_bytes, locate, new_secret, spent_in, AdditionRecord, HtlcNote, HtlcSpend, Located};
+use intents_protocol::lock_note;
+use light_core::swap::{block_records, hex, hex_bytes, locate, new_secret, record_announcement, spent_in, AdditionRecord, HtlcNote, HtlcSpend, Located, ONE_NOTE_KEY};
 use light_core::LightWallet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,6 +53,58 @@ struct Book {
     /// The outputs of this wallet's claims and refunds, newest last: they mark a spend as its own.
     #[serde(default)]
     spends: Vec<AdditionRecord>,
+    /// Counterparties' locks for this wallet, found by a restore (sealed to its note keys).
+    #[serde(default)]
+    received: Vec<Received>,
+}
+
+/// A lock a counterparty made for this wallet, as its sealed copy on chain says.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Received {
+    note: HtlcNote,
+    claim_index: u64,
+    height: u64,
+}
+
+/// The giver's own record of a lock, sealed into the lock's transaction to the giver's seed.
+#[derive(Serialize, Deserialize)]
+struct OwnRecord {
+    secret: String,
+    note: HtlcNote,
+    refund_index: u64,
+}
+
+/// The note sealed to the receiver's note key; the claim index beside a key that serves all
+/// the receiver's swaps.
+#[derive(Serialize, Deserialize)]
+struct TheirRecord {
+    note: HtlcNote,
+    #[serde(default)]
+    claim_index: Option<u64>,
+}
+
+/// The swap file is missing: never read as "no swaps", since the locks may be on chain.
+#[derive(Debug)]
+pub struct NoSwapFile;
+
+impl std::fmt::Display for NoSwapFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no swap file: restore this wallet's swaps from the chain first (htlc_restore)")
+    }
+}
+
+impl std::error::Error for NoSwapFile {}
+
+/// Note keys a restore tries beyond the highest swap key this wallet knows of.
+const NOTE_KEYS_SEARCHED: u64 = 256;
+
+/// Where a restore that ran out of time goes on from.
+#[derive(Default, Serialize, Deserialize)]
+struct RestoreProgress {
+    next: u64,
+    last: Option<String>,
+    locks: Vec<Lock>,
+    received: Vec<Received>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,11 +125,24 @@ const SPENDS_KEPT: usize = 1000;
 
 impl Wallets {
     fn book(&self, network_id: &str) -> Result<Book> {
+        self.book_if_any(network_id)?.ok_or_else(|| NoSwapFile.into())
+    }
+
+    fn book_if_any(&self, network_id: &str) -> Result<Option<Book>> {
         match fs::read(self.dir(network_id)?.join("swaps.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Book::default()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// An empty swap file, for a wallet that is new (it has no swaps anywhere).
+    pub(crate) fn new_book(&self, network_id: &str) -> Result<()> {
+        self.save_book(network_id, &Book::default())
+    }
+
+    pub(crate) fn has_book(&self, network_id: &str) -> bool {
+        self.dir(network_id).is_ok_and(|d| d.join("swaps.json").exists())
     }
 
     fn save_book(&self, network_id: &str, book: &Book) -> Result<()> {
@@ -92,11 +158,15 @@ impl Wallets {
 
     /// A fresh swap key: its lock goes to the counterparty as this wallet's
     /// claim key.
-    pub fn htlc_claim_lock(&self, network_id: &str, network: Network) -> Result<Value> {
+    ///
+    /// With it comes the note key the NPT giver seals the lock's note to: the key of this
+    /// index, or with `one_key` (a solver) one key for all swaps.
+    pub fn htlc_claim_lock(&self, network_id: &str, network: Network, one_key: bool) -> Result<Value> {
         let wallet = self.load(network_id, network)?.context("no wallet")?;
         let mut book = self.book(network_id)?;
         let index = self.take_index(network_id, &mut book)?;
-        Ok(json!({ "index": index, "claim_lock": wallet.swap_lock(index).to_hex() }))
+        let note_key = lock_note::note_public(&wallet.note_key_secret(if one_key { ONE_NOTE_KEY } else { index }));
+        Ok(json!({ "index": index, "claim_lock": wallet.swap_lock(index).to_hex(), "note_key": hex(&note_key) }))
     }
 
     /// Makes a swap's secret ahead of its lock and returns the hash lock, for
@@ -124,11 +194,16 @@ impl Wallets {
         claim_lock: &str,
         refund_after_ms: u64,
         prepared: Option<&str>,
+        note_key: Option<(&str, Option<u64>)>,
         now_ms: u64,
         node: &dyn Node,
         proving: Proving,
     ) -> Result<Value> {
         ensure!(refund_after_ms > now_ms, "the refund time must be in the future");
+        let note_key: Option<([u8; 32], Option<u64>)> = match note_key {
+            Some((key, index)) => Some((hex_bytes(key)?.try_into().map_err(|_| anyhow::anyhow!("a note key is 32 bytes"))?, index)),
+            None => None,
+        };
         let claim_lock = light_core::neptune_wallet::twenty_first::prelude::Digest::try_from_hex(claim_lock.trim())
             .context("the claim lock is not a digest")?;
         // Asked again for a prepared swap that is already locked (a lost reply, a reloaded
@@ -175,8 +250,10 @@ impl Wallets {
                 (secret, light_core::swap::hash_lock(&secret))
             }
         };
+        let record_key = wallet.record_key();
+        let records = |note: &HtlcNote| lock_records(&record_key, &hex(&secret), note, refund_index, note_key);
         let (details, note) =
-            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms)?;
+            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms, records)?;
         // Keep the secret before anything is sent: a lock whose secret was
         // lost could only be refunded.
         let id = hex(&hash_lock)[..16].to_string();
@@ -408,6 +485,19 @@ impl Wallets {
         let tip = view::tip_now(node)?;
         Ok(match find(&note, from_height, &tip, node)? {
             Some(at) => {
+                // The lock must carry this note sealed to this wallet: then its seed alone can
+                // still claim it.
+                let opens = |key: &[u8; 32], index: Option<u64>| {
+                    super::blocks(node, at.height, at.height).ok().into_iter().flatten().flat_map(|b| block_records(&b)).any(|bytes| {
+                        lock_note::open_sealed(key, &bytes)
+                            .and_then(|plain| serde_json::from_slice::<TheirRecord>(&plain).ok())
+                            .is_some_and(|r| r.note == note && (index.is_none() || r.claim_index == index))
+                    })
+                };
+                ensure!(
+                    opens(&wallet.note_key_secret(claim_index), None) || opens(&wallet.note_key_secret(ONE_NOTE_KEY), Some(claim_index)),
+                    "the lock does not carry its note for this wallet"
+                );
                 let depth = tip.height.saturating_sub(at.height) + 1;
                 json!({ "found": true, "depth": depth, "deep_enough": depth >= min_depth, "height": at.height, "refund_after_ms": note.refund_after_ms, "tip": tip.height })
             }
@@ -416,7 +506,223 @@ impl Wallets {
     }
 }
 
+impl Wallets {
+    /// Finds this wallet's swap locks on chain from its seed alone: its own locks (sealed to
+    /// its record key) and counterparties' locks for it (sealed to its note keys). Scans from
+    /// the wallet's first block to the node's tip; a scan that runs out of time keeps where it
+    /// came and goes on at the next call. Only at the tip is the swap file written: what was
+    /// found is added, nothing dropped, and a swap file that does not read is moved aside.
+    /// The reply names locks and indices, never a secret.
+    pub fn htlc_restore(&self, network_id: &str, network: Network, search_keys: Option<u64>, node: &dyn Node) -> Result<Value> {
+        let wallet = self.load(network_id, network)?.context("no wallet")?;
+        let dir = self.dir(network_id)?;
+        let book = match self.book_if_any(network_id) {
+            Ok(book) => book,
+            Err(_) => {
+                let aside = format!("swaps.json.unreadable-{}", super::now_ms());
+                fs::rename(dir.join("swaps.json"), dir.join(&aside))?;
+                return Ok(json!({ "done": false, "moved_aside": aside, "message": "the swap file did not read; it was moved aside, ask again" }));
+            }
+        };
+        let next_index = book.as_ref().map_or(0, |b| b.next_index);
+        let searched = search_keys.unwrap_or(NOTE_KEYS_SEARCHED).max(next_index + 1);
+        let mut keys: Vec<([u8; 32], Option<u64>)> = vec![(wallet.note_key_secret(ONE_NOTE_KEY), None)];
+        keys.extend((0..searched).map(|i| (wallet.note_key_secret(i), Some(i))));
+        let record_key = wallet.record_key();
+
+        let first = wallet.state().first_height.unwrap_or(1).max(1);
+        let mut progress: RestoreProgress = match fs::read(dir.join("restore.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => RestoreProgress::default(),
+        };
+        if progress.next == 0 {
+            progress.next = first;
+        }
+        let tip = view::tip_now(node)?;
+        let last = progress.last.as_deref().map(light_core::neptune_wallet::twenty_first::prelude::Digest::try_from_hex).transpose()?;
+        let mut found_locks = vec![];
+        let mut found_received = vec![];
+        let visit = |batch: &[light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock]| {
+            for block in batch {
+                let height = view::height_of(block);
+                for bytes in block_records(block) {
+                    if let Some(own) = lock_note::open_own(&record_key, &bytes).and_then(|p| serde_json::from_slice::<OwnRecord>(&p).ok()) {
+                        let id = own.note.hash_lock.get(..16).unwrap_or_default().to_string();
+                        found_locks.push(Lock { id, secret: own.secret, note: own.note, refund_index: own.refund_index, sent_at_height: height.saturating_sub(1), located: None });
+                        continue;
+                    }
+                    for (key, index) in &keys {
+                        if let Some(theirs) = lock_note::open_sealed(key, &bytes).and_then(|p| serde_json::from_slice::<TheirRecord>(&p).ok()) {
+                            if let Some(claim_index) = index.or(theirs.claim_index) {
+                                found_received.push(Received { note: theirs.note, claim_index, height });
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let walked = match view::walk_on(node, progress.next, last, &tip, std::time::Duration::from_secs(100), visit) {
+            Ok(walked) => walked,
+            // A block replaced since the last call: start over.
+            Err(e) if format!("{e}").contains("does not link") || format!("{e}").contains("do not end") => {
+                let _ = fs::remove_file(dir.join("restore.json"));
+                bail!("the chain changed under the restore; ask again ({e})");
+            }
+            Err(e) => return Err(e),
+        };
+        progress.locks.extend(found_locks);
+        progress.received.extend(found_received);
+        progress.next = walked.next;
+        progress.last = walked.last.map(|d| d.to_hex());
+        if !walked.done {
+            super::write_flushed(&dir, "restore.json", &serde_json::to_vec(&progress)?)?;
+            return Ok(json!({ "done": false, "at": walked.next, "tip": tip.height }));
+        }
+
+        let mut book = book.unwrap_or_default();
+        let (mut own, mut received) = (vec![], vec![]);
+        for lock in progress.locks {
+            book.next_index = book.next_index.max(lock.refund_index + 1);
+            own.push(json!({ "swap_id": lock.id, "amount": lock.note.amount, "refund_after_ms": lock.note.refund_after_ms, "hash_lock": lock.note.hash_lock, "from_height": lock.sent_at_height }));
+            if !book.locks.iter().any(|l| l.id == lock.id) {
+                book.locks.push(lock);
+            }
+        }
+        for r in progress.received {
+            book.next_index = book.next_index.max(r.claim_index + 1);
+            received.push(json!({ "note": r.note, "claim_index": r.claim_index, "from_height": r.height.saturating_sub(1) }));
+            if !book.received.iter().any(|k| k.note == r.note) {
+                book.received.push(r);
+            }
+        }
+        self.save_book(network_id, &book)?;
+        let _ = fs::remove_file(dir.join("restore.json"));
+        Ok(json!({ "done": true, "tip": tip.height, "from_height": first, "own": own, "received": received, "note_keys_searched": searched }))
+    }
+}
+
+/// The records a lock's transaction carries: the giver's own (under its record key), and the
+/// note sealed to the receiver's note key when one was named.
+pub(crate) fn lock_records(
+    record_key: &[u8; 32],
+    secret: &str,
+    note: &HtlcNote,
+    refund_index: u64,
+    note_key: Option<([u8; 32], Option<u64>)>,
+) -> Result<Vec<light_core::neptune_consensus::transaction::announcement::Announcement>> {
+    let own = OwnRecord { secret: secret.to_string(), note: note.clone(), refund_index };
+    let mut records = vec![record_announcement(&lock_note::seal_own(record_key, &serde_json::to_vec(&own)?))];
+    if let Some((key, claim_index)) = note_key {
+        let theirs = TheirRecord { note: note.clone(), claim_index };
+        let sealed = lock_note::seal_to(&key, &serde_json::to_vec(&theirs)?).context("the note key is not a usable key")?;
+        records.push(record_announcement(&sealed));
+    }
+    Ok(records)
+}
+
 /// The note's coin in blocks `from..=tip`, on the tip's chain.
 fn find(note: &HtlcNote, from: u64, tip: &Tip, node: &dyn Node) -> Result<Option<Located>> {
     view::walk(node, from, tip, |batch| locate(note, batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::test_chain::{ChainNode, NETWORK, PHRASE};
+    use light_core::neptune_consensus::transaction::utxo::Utxo;
+    use light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+
+    const NET: &str = "neptune-regtest";
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("swaps-{name}-{}-{}", std::process::id(), rand::random::<u32>()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A lock of 5 NPT as `giver` would make it, claimable by `claim_lock`.
+    fn note(giver: &LightWallet, claim_lock: &str, hash_lock: &[u8; 32]) -> HtlcNote {
+        let mut note = HtlcNote {
+            hash_lock: hex(hash_lock),
+            refund_after_ms: 1_900_000_000_000,
+            claim_lock: claim_lock.to_string(),
+            refund_lock: giver.swap_lock(0).to_hex(),
+            amount: "5".into(),
+            utxo: Utxo::new_native_currency(Default::default(), NativeCurrencyAmount::coins(5)),
+            sender_randomness: rand::random(),
+            receiver_preimage: rand::random(),
+        };
+        note.utxo = Utxo::new_native_currency(note.htlc().unwrap().program().hash(), NativeCurrencyAmount::coins(5));
+        note
+    }
+
+    #[test]
+    fn a_seed_alone_finds_its_swap_locks_and_the_receiver_checks_its_sealed_note() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let (giver_root, receiver_root) = (root("giver"), root("receiver"));
+        let giver = Wallets::new(Some(giver_root.clone()));
+        let receiver = Wallets::new(Some(receiver_root.clone()));
+        let other_phrase = light_core::new_phrase().join(" ");
+        giver.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+        receiver.import(NET, NETWORK, &other_phrase, 0, &node).unwrap();
+
+        // An imported seed has no swap file: never read as "no swaps".
+        let err = receiver.htlc_claim_lock(NET, NETWORK, false).unwrap_err();
+        assert!(err.downcast_ref::<NoSwapFile>().is_some(), "{err:#}");
+        let empty = receiver.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        assert_eq!((empty["done"].as_bool(), empty["own"].as_array().map(Vec::len)), (Some(true), Some(0)), "{empty}");
+        let app_key = receiver.htlc_claim_lock(NET, NETWORK, false).unwrap();
+        let solver_key = receiver.htlc_claim_lock(NET, NETWORK, true).unwrap();
+        assert_ne!(app_key["note_key"], solver_key["note_key"]);
+
+        // Two locks land: one sealed to the app key (index 0), one to the one key with index 1.
+        let giver_wallet = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let key = |k: &Value| -> [u8; 32] { hex_bytes(k["note_key"].as_str().unwrap()).unwrap().try_into().unwrap() };
+        let (secret, hash_lock) = new_secret();
+        let first = note(&giver_wallet, app_key["claim_lock"].as_str().unwrap(), &hash_lock);
+        let records = lock_records(&giver_wallet.record_key(), &hex(&secret), &first, 0, Some((key(&app_key), None))).unwrap();
+        node.block_with(vec![first.addition_record()], records);
+        let second = note(&giver_wallet, solver_key["claim_lock"].as_str().unwrap(), &new_secret().1);
+        let records = lock_records(&giver_wallet.record_key(), &hex(&secret), &second, 1, Some((key(&solver_key), Some(1)))).unwrap();
+        node.block_with(vec![second.addition_record()], records);
+        // A lock without the receiver's sealed note.
+        let bare = note(&giver_wallet, app_key["claim_lock"].as_str().unwrap(), &new_secret().1);
+        node.block_with(vec![bare.addition_record()], lock_records(&giver_wallet.record_key(), &hex(&secret), &bare, 2, None).unwrap());
+        node.mine(2);
+
+        let nau = |n: &HtlcNote| n.utxo.get_native_currency_amount().to_nau().to_string();
+        let check = |n: &HtlcNote, index| receiver.htlc_check(NET, NETWORK, n.clone(), 1, &n.hash_lock, index, &nau(n), 0, 1, &node);
+        assert_eq!(check(&first, 0).unwrap()["deep_enough"], true);
+        assert_eq!(check(&second, 1).unwrap()["deep_enough"], true);
+        assert!(check(&bare, 0).unwrap_err().to_string().contains("does not carry its note"));
+
+        // The giver's folder is gone: its seed finds its locks and their secrets again.
+        let restored = giver.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        assert_eq!(restored["own"].as_array().unwrap().len(), 3, "{restored}");
+        assert!(!restored.to_string().contains(&hex(&secret)), "no secret in the reply");
+        let id = &hex(&hash_lock)[..16];
+        assert_eq!(giver.htlc_secret(NET, id).unwrap()["secret"], hex(&secret));
+        assert_eq!(giver.htlc_status(NET, Some(id), None, 0, &node).unwrap()["found"], true);
+        assert!(giver.book(NET).unwrap().next_index >= 3, "no swap key used again");
+
+        // The receiver's folder is gone: it finds both locks for it, with their claim indices.
+        fs::remove_file(receiver_root.join(NET).join("swaps.json")).unwrap();
+        let restored = receiver.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        let mut indices: Vec<u64> = restored["received"].as_array().unwrap().iter().map(|r| r["claim_index"].as_u64().unwrap()).collect();
+        indices.sort();
+        assert_eq!(indices, vec![0, 1], "{restored}");
+        assert!(receiver.book(NET).unwrap().next_index >= 2);
+
+        // A swap file that does not read is moved aside, never overwritten.
+        fs::write(receiver_root.join(NET).join("swaps.json"), b"{ not json").unwrap();
+        let moved = receiver.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        let aside = moved["moved_aside"].as_str().unwrap();
+        assert_eq!(fs::read(receiver_root.join(NET).join(aside)).unwrap(), b"{ not json");
+        assert_eq!(receiver.htlc_restore(NET, NETWORK, None, &node).unwrap()["received"].as_array().unwrap().len(), 2);
+        for r in [giver_root, receiver_root] {
+            fs::remove_dir_all(r).unwrap();
+        }
+    }
 }

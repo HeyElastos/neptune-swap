@@ -12,6 +12,7 @@
 use anyhow::{bail, ensure, Context, Result};
 pub use htlc::hash_lock;
 use htlc::{Htlc, Spend};
+use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernelField;
@@ -94,6 +95,48 @@ pub struct Located {
     pub aocl_index: u64,
 }
 
+/// A lock record on chain: flagged as a symmetric-key notification with a receiver tag no
+/// key has, so no wallet takes it for a coin, then its length in bytes and 7 bytes a word.
+pub fn record_announcement(bytes: &[u8]) -> Announcement {
+    use tasm_lib::triton_vm::prelude::BFieldElement;
+    let tag = BFieldElement::new(rand::random::<u64>());
+    let mut message = vec![BFieldElement::new(RECORD_FLAG), tag, BFieldElement::new(bytes.len() as u64)];
+    message.extend(bytes.chunks(7).map(|chunk| {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        BFieldElement::new(u64::from_le_bytes(word))
+    }));
+    Announcement { message }
+}
+
+/// The flag of a symmetric-key notification, which lock records wear.
+const RECORD_FLAG: u64 = 80;
+
+/// The bytes of a lock record, if `announcement` has the form of one.
+pub fn record_bytes(announcement: &Announcement) -> Option<Vec<u8>> {
+    let [flag, _tag, len, words @ ..] = announcement.message.as_slice() else { return None };
+    let len = usize::try_from(len.value()).ok()?;
+    if flag.value() != RECORD_FLAG || words.len() != len.div_ceil(7) || len > 64 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 7);
+    for word in words {
+        let word = word.value().to_le_bytes();
+        if word[7] != 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&word[..7]);
+    }
+    bytes.truncate(len);
+    Some(bytes)
+}
+
+/// Every lock record in `block`.
+pub fn block_records(block: &RpcWalletBlock) -> Vec<Vec<u8>> {
+    let kernel: BlockKernel = block.kernel.clone().into();
+    kernel.body.transaction_kernel.announcements.iter().filter_map(record_bytes).collect()
+}
+
 /// Finds the note's coin among `blocks` (as `wallet_getBlocks` returns them).
 pub fn locate(note: &HtlcNote, blocks: &[RpcWalletBlock]) -> Option<Located> {
     let record = note.addition_record();
@@ -133,6 +176,12 @@ pub enum HtlcSpend {
 
 const SWAP_DOMAIN: &[u8] = b"neptune-intents/htlc-secret/v1";
 const SOLVER_DOMAIN: &[u8] = b"neptune-swap/solver-key/v1";
+const RECORD_DOMAIN: &[u8] = b"neptune-swap/lock-record-key/v1";
+const NOTE_KEY_DOMAIN: &[u8] = b"neptune-swap/note-key/v1";
+
+/// The note key a solver names in every quote (one key for all its swaps: it answers more
+/// quotes than any search could cover); apps name the key at their claim-key index.
+pub const ONE_NOTE_KEY: u64 = 1 << 32;
 
 impl LightWallet {
     /// The secret behind swap key `index`. Derived from the seed at a block
@@ -160,6 +209,33 @@ impl LightWallet {
         hasher.finalize().into()
     }
 
+    /// 32 bytes of this seed's own, for `domain`, at a height of their own far below every
+    /// other key's (`base` + `index` down from the field's largest element).
+    fn seed_bytes(&self, domain: &[u8], base: u64, index: u64) -> [u8; 32] {
+        use sha2::Digest as _;
+        let tag = Tip5::hash_varlen(&domain.iter().map(|b| u64::from(*b).into()).collect::<Vec<_>>());
+        let height = BlockHeight::from(tasm_lib::triton_vm::prelude::BFieldElement::MAX - base - index);
+        let secret = self.entropy.generate_sender_randomness(height, tag);
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(domain);
+        for e in secret.values() {
+            hasher.update(e.value().to_le_bytes());
+        }
+        hasher.finalize().into()
+    }
+
+    /// The key that seals this wallet's own records of its swap locks (on chain, in each
+    /// lock's transaction): the seed alone opens them again.
+    pub fn record_key(&self) -> [u8; 32] {
+        self.seed_bytes(RECORD_DOMAIN, 1 << 41, 0)
+    }
+
+    /// The secret of note key `index` (X25519): a lock's note is sealed on chain to its
+    /// public half, named by this wallet as the NPT receiver.
+    pub fn note_key_secret(&self, index: u64) -> [u8; 32] {
+        self.seed_bytes(NOTE_KEY_DOMAIN, 1 << 42, index)
+    }
+
     /// The lock (hash of the secret) of swap key `index`: what this wallet
     /// gives the counterparty as its claim or refund key.
     pub fn swap_lock(&self, index: u64) -> Digest {
@@ -177,6 +253,7 @@ impl LightWallet {
         refund_index: u64,
         basis: crate::send::SpendBasis,
         now_ms: u64,
+        records: impl FnOnce(&HtlcNote) -> Result<Vec<Announcement>>,
     ) -> Result<(TransactionDetails, HtlcNote)> {
         let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index) };
         let utxo = Utxo::new_native_currency(htlc.program().hash(), plan.amount);
@@ -196,6 +273,9 @@ impl LightWallet {
         // No on-chain notification: the note goes to the counterparty directly.
         let output = TxOutput::no_notification_as_change(utxo, sender_randomness, receiver_preimage.hash());
         let (details, _) = self.build_spend(plan, basis, output, now_ms)?;
+        // The lock's records ride in its own transaction: whoever holds a seed of the swap
+        // can finish it from the chain alone.
+        let details = details.with_announcements(records(&note)?);
         Ok((details, note))
     }
 

@@ -44,13 +44,35 @@ pub(crate) fn tip_now(node: &dyn Node) -> Result<Tip> {
 /// The first answer `visit` gives is kept, and the walk still goes on to the tip, so what was
 /// found is on the tip's chain.
 pub(crate) fn walk<T>(node: &dyn Node, from: u64, tip: &Tip, mut visit: impl FnMut(&[RpcWalletBlock]) -> Option<T>) -> Result<Option<T>> {
-    let mut start = from.max(1);
-    let mut parent: Option<Digest> = None;
     let mut found = None;
-    let deadline = std::time::Instant::now() + WALK_LIMIT;
+    let walked = walk_on(node, from.max(1), None, tip, WALK_LIMIT, |batch| {
+        if found.is_none() {
+            found = visit(batch);
+        }
+    })?;
+    ensure!(walked.done, "the search reached block {} of {} in time; ask again", walked.next, tip.height);
+    Ok(found)
+}
+
+/// How far a walk came.
+pub(crate) struct Walked {
+    /// The next height to walk from.
+    pub next: u64,
+    /// The hash of the last block walked, which the next one must link to.
+    pub last: Option<Digest>,
+    /// Whether it reached the tip (and ended at its hash).
+    pub done: bool,
+}
+
+/// Walks from `from` to `tip` as [`walk`] does, the first block linked to `parent` when
+/// given, for at most `limit`; a walk that runs out of time says how far it came, to go on
+/// from there.
+pub(crate) fn walk_on(node: &dyn Node, from: u64, mut parent: Option<Digest>, tip: &Tip, limit: std::time::Duration, mut visit: impl FnMut(&[RpcWalletBlock])) -> Result<Walked> {
+    let mut start = from;
+    let deadline = std::time::Instant::now() + limit;
     while start <= tip.height {
         if std::time::Instant::now() >= deadline {
-            bail!("the search reached block {start} of {} in time; ask again", tip.height);
+            return Ok(Walked { next: start, last: parent, done: false });
         }
         let end = tip.height.min(start + BATCH - 1);
         let batch = blocks(node, start, end)?;
@@ -62,15 +84,13 @@ pub(crate) fn walk<T>(node: &dyn Node, from: u64, tip: &Tip, mut visit: impl FnM
             }
             parent = Some(block.hash());
         }
-        if found.is_none() {
-            found = visit(&batch);
-        }
+        visit(&batch);
         start = end + 1;
     }
-    if from.max(1) <= tip.height {
+    if from <= tip.height {
         ensure!(parent == Some(tip.hash), "the blocks searched do not end at the node's tip");
     }
-    Ok(found)
+    Ok(Walked { next: start, last: parent, done: true })
 }
 
 #[cfg(test)]

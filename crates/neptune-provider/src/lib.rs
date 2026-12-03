@@ -90,6 +90,15 @@ enum Request {
     },
     HtlcClaimLock {
         network: String,
+        /// One note key for all swaps (a solver), not the key of this index.
+        #[serde(default)]
+        one_key: bool,
+    },
+    /// Finds this wallet's swap locks on chain from its seed (see `Wallets::htlc_restore`).
+    HtlcRestore {
+        network: String,
+        #[serde(default)]
+        search_keys: Option<u64>,
     },
     HtlcPrepare {
         network: String,
@@ -102,6 +111,12 @@ enum Request {
         refund_after_ms: u64,
         #[serde(default)]
         swap_id: Option<String>,
+        /// The receiver's note key (hex), and its claim-key index when that key serves all
+        /// its swaps: the lock carries its note sealed to it.
+        #[serde(default)]
+        note_key: Option<String>,
+        #[serde(default)]
+        note_index: Option<u64>,
         /// Prove on a background thread and answer with a `job` at once.
         #[serde(default)]
         background: bool,
@@ -346,10 +361,15 @@ impl Provider {
             Request::WalletSend { network, to, amount, fee } => self.wallet(&network, |w, n| {
                 w.wallets.send(&n.id, n.chain, &to, &amount, &fee, now_ms(), &HttpNode(n.rpc.clone()))
             }),
-            Request::HtlcClaimLock { network } => self.swap_start(&network, |w, n| w.wallets.htlc_claim_lock(&n.id, n.chain)),
+            Request::HtlcClaimLock { network, one_key } => self.swap_start(&network, |w, n| w.wallets.htlc_claim_lock(&n.id, n.chain, one_key)),
+            // Outside the swap-start rule: a restore only finds what is already locked.
+            Request::HtlcRestore { network, search_keys } => {
+                self.wallet(&network, |w, n| w.wallets.htlc_restore(&n.id, n.chain, search_keys, &HttpNode(n.rpc.clone())))
+            }
             Request::HtlcPrepare { network } => self.swap_start(&network, |w, n| w.wallets.htlc_prepare(&n.id, n.chain, now_ms())),
-            Request::HtlcLock { network, amount, fee, claim_lock, refund_after_ms, swap_id, background } => self.swap_start(&network, |w, n| {
-                w.wallets.htlc_lock(&n.id, n.chain, &amount, &fee, &claim_lock, refund_after_ms, swap_id.as_deref(), now_ms(), &HttpNode(n.rpc.clone()), proving(background))
+            Request::HtlcLock { network, amount, fee, claim_lock, refund_after_ms, swap_id, note_key, note_index, background } => self.swap_start(&network, |w, n| {
+                let note_key = note_key.as_deref().map(|k| (k, note_index));
+                w.wallets.htlc_lock(&n.id, n.chain, &amount, &fee, &claim_lock, refund_after_ms, swap_id.as_deref(), note_key, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
             }),
             Request::HtlcCheck { network, note, from_height, hash_lock, claim_index, amount_nau, least_refund_after_ms, min_depth } => {
                 self.swap_start(&network, |w, n| {
@@ -435,6 +455,8 @@ impl Provider {
         };
         match op(self, found) {
             Ok(data) => ok(Some(data)),
+            // Its own code: the app answers it with a restore, never with "no swaps".
+            Err(e) if e.downcast_ref::<wallet::NoSwapFile>().is_some() => error("no_swap_file", &format!("{e:#}")),
             Err(e) => error("wallet_error", &format!("{e:#}")),
         }
     }

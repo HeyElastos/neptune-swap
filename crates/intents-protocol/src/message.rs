@@ -263,6 +263,14 @@ pub struct Quote {
     /// The solver's key on the intent's `want` chain (it gives that asset).
     pub refund_key: String,
     pub expires_at: u64,
+    /// The solver's note key (X25519, hex): here when the solver receives NPT. The NPT lock
+    /// carries the note sealed to it, so the solver's seed alone can still claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_key: Option<String>,
+    /// The swap-key index of `claim_key`, beside a note key that serves all the solver's
+    /// swaps: sealed into the lock with the note, so a restored solver knows its claim key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_index: Option<u64>,
 }
 
 impl Quote {
@@ -288,7 +296,8 @@ impl Quote {
         if self.neptune_lock_secs < least || self.neptune_lock_secs > MAX_LOCK_SECS {
             return Err(Error::invalid("neptune_lock_secs", "outside the gap and the maximum"));
         }
-        check_holder("hash_lock", &self.hash_lock, i.want.is_npt())
+        check_holder("hash_lock", &self.hash_lock, i.want.is_npt())?;
+        check_note_key(&self.note_key, i.give.is_npt())
     }
 }
 
@@ -300,7 +309,12 @@ impl Message for Quote {
         check_hex("intent", &self.intent, 64)?;
         check_expiry(self.expires_at, now)?;
         check_positive("want_amount", self.want_amount)?;
-        check_hash_lock(&self.hash_lock)
+        check_hash_lock(&self.hash_lock)?;
+        check_note_key_hex(&self.note_key)?;
+        if self.note_index.is_some() && self.note_key.is_none() {
+            return Err(Error::invalid("note_index", "only beside a note key"));
+        }
+        Ok(())
     }
 }
 
@@ -318,6 +332,10 @@ pub struct Accept {
     pub claim_key: String,
     /// The user's key on the intent's `give` chain.
     pub refund_key: String,
+    /// The user's note key (X25519, hex): here when the user receives NPT. The NPT lock
+    /// carries the note sealed to it, so the user's seed alone can still claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_key: Option<String>,
 }
 
 impl Accept {
@@ -335,7 +353,8 @@ impl Accept {
         check_expiry(quote.body.expires_at, now)?;
         check_key("claim_key", &self.claim_key, intent.body.want.chain)?;
         check_key("refund_key", &self.refund_key, intent.body.give.chain)?;
-        check_holder("hash_lock", &self.hash_lock, intent.body.give.is_npt())
+        check_holder("hash_lock", &self.hash_lock, intent.body.give.is_npt())?;
+        check_note_key(&self.note_key, intent.body.want.is_npt())
     }
 }
 
@@ -345,7 +364,8 @@ impl Message for Accept {
     fn validate(&self, _now: u64) -> Result<(), Error> {
         check_version(self.v)?;
         check_hex("quote", &self.quote, 64)?;
-        check_hash_lock(&self.hash_lock)
+        check_hash_lock(&self.hash_lock)?;
+        check_note_key_hex(&self.note_key)
     }
 }
 
@@ -471,6 +491,19 @@ fn check_holder(field: &'static str, hash_lock: &Option<String>, sender_gives_np
         (true, true) | (false, false) => Ok(()),
         (false, true) => Err(Error::invalid(field, "missing: the NPT giver sets it")),
         (true, false) => Err(Error::invalid(field, "only the NPT giver sets it")),
+    }
+}
+
+fn check_note_key_hex(note_key: &Option<String>) -> Result<(), Error> {
+    note_key.as_deref().map_or(Ok(()), |k| check_hex("note_key", k, 64))
+}
+
+/// The note key comes from the NPT receiver and from no one else.
+fn check_note_key(note_key: &Option<String>, sender_receives_npt: bool) -> Result<(), Error> {
+    match (note_key.is_some(), sender_receives_npt) {
+        (true, true) | (false, false) => Ok(()),
+        (false, true) => Err(Error::invalid("note_key", "missing: the NPT receiver names it")),
+        (true, false) => Err(Error::invalid("note_key", "only the NPT receiver names it")),
     }
 }
 

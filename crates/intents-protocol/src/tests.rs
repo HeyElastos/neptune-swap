@@ -69,6 +69,8 @@ fn quote_for(intent: &Intent) -> Quote {
         claim_key: claim,
         refund_key: refund,
         expires_at: NOW + 120,
+        note_key: intent.give.is_npt().then(|| "5e".repeat(32)),
+        note_index: intent.give.is_npt().then_some(7),
     }
 }
 
@@ -80,6 +82,7 @@ fn accept_for(intent: &Intent, quote: &Quote) -> Accept {
         hash_lock: intent.give.is_npt().then(hash_lock),
         claim_key: claim,
         refund_key: refund,
+        note_key: intent.want.is_npt().then(|| "6f".repeat(32)),
     }
 }
 
@@ -351,4 +354,23 @@ fn a_decoded_message_is_kept_with_its_signer_as_text() {
 fn ethereum_waits_past_finality_and_base_twenty_blocks() {
     assert!(Chain::Ethereum.confirmations() > 95, "past the 64 to 95 slots to finality");
     assert_eq!(Chain::Base.confirmations(), 20);
+}
+
+#[test]
+fn the_note_key_comes_from_the_npt_receiver_alone_and_old_records_still_read() {
+    for intent in [intent(), intent_for_npt()] {
+        let quote = quote_for(&intent);
+        let accept = accept_for(&intent, &quote);
+        check(&intent, &quote, &accept, 1, NOW).unwrap();
+        // Missing where the sender receives NPT, or named by the NPT giver: refused.
+        let flipped = |k: &Option<String>| if k.is_some() { None } else { Some("7a".repeat(32)) };
+        let bad_quote = Quote { note_key: flipped(&quote.note_key), ..quote.clone() };
+        assert!(decoded(&intent, 1).digest == bad_quote.intent && bad_quote.answers(&decoded(&intent, 1)).is_err());
+        let bad_accept = Accept { note_key: flipped(&accept.note_key), ..accept.clone() };
+        assert!(check(&intent, &quote, &bad_accept, 1, NOW).is_err());
+    }
+    // A record stored before note keys existed still reads.
+    let stored = serde_json::json!({ "v": 2, "quote": "00".repeat(32), "claim_key": "aa", "refund_key": "bb" });
+    let old: Accept = serde_json::from_value(stored).unwrap();
+    assert_eq!(old.note_key, None);
 }

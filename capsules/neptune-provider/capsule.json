@@ -57,7 +57,8 @@
           "htlc_claim_lock",
           "htlc_prepare",
           "offer_sign",
-          "swap_save"
+          "swap_save",
+          "htlc_restore"
         ]
       },
       {
@@ -146,6 +147,15 @@
           "audit": "summary",
           "resource": "elastos://neptune/*",
           "operation": "wallet_sync"
+        },
+        {
+          "id": "swap.restore",
+          "description": "Find this wallet's swap locks on chain from its seed (no secrets in the reply)",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "summary",
+          "resource": "elastos://neptune/*",
+          "operation": "htlc_restore"
         },
         {
           "id": "wallet.send",
