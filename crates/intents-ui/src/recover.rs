@@ -8,7 +8,7 @@
 //!   one claimed it before its refund time.
 
 use evm_htlc::{parse_word, Word};
-use intents_protocol::{NPT_FEE, NPT_SETTLED_DEPTH};
+use intents_protocol::NPT_SETTLED_DEPTH;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -215,7 +215,9 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
         Next::Wait(line) => r.line = line,
         Next::Ask => {
             let reply = match (&r.lock, secret) {
-                (Lock::Own { swap_id, .. }, _) => call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE, "background": true })).await?,
+                (Lock::Own { swap_id, refund_after_ms, .. }, _) => {
+                    call("htlc_refund", json!({ "swap_id": swap_id, "fee": intents_protocol::npt_refund_fee(now * 1000, *refund_after_ms), "background": true })).await?
+                }
                 (Lock::Received { note, claim_index, from_height }, Some(secret)) => {
                     let body = json!({ "note": note, "preimage": &evm_htlc::hex(&secret)[2..], "claim_index": claim_index, "fee": intents_protocol::npt_claim_fee(now * 1000, note["refund_after_ms"].as_u64().unwrap_or(0)), "from_height": from_height, "background": true });
                     call("htlc_claim", body).await?

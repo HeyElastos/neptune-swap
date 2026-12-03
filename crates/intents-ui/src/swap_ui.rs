@@ -1096,7 +1096,9 @@ async fn step(
             let tip_at = spent["tip_at_ms"].as_u64().unwrap_or(0);
             if spent["found"] == false && swap.neptune_refund_ms().is_some_and(|ms| tip_at > ms + NPT_NEVER_LANDED_MS) {
                 let swap_id = swap.swap_id().ok_or("no NPT lock of yours")?.to_string();
-                let cancel = provider("htlc_cancel", network, json!({ "swap_id": swap_id, "fee": intents_protocol::NPT_FEE, "background": true }), token).await?;
+                let opened = swap.neptune_refund_ms().unwrap_or(0) + NPT_NEVER_LANDED_MS;
+                let fee = intents_protocol::npt_refund_fee(now * 1000, opened);
+                let cancel = provider("htlc_cancel", network, json!({ "swap_id": swap_id, "fee": fee, "background": true }), token).await?;
                 if cancel["input_spent"] == true {
                     let depth = cancel["depth"].as_u64().unwrap_or(0);
                     if depth >= NPT_SETTLED_DEPTH {
@@ -1113,7 +1115,7 @@ async fn step(
                 }
             }
             if swap.submitted_at.is_none_or(|at| now >= at + RESUBMIT_SECS) {
-                let reply = provider("htlc_refund", network, swap.npt_refund_request()?, token).await?;
+                let reply = provider("htlc_refund", network, swap.npt_refund_request(now)?, token).await?;
                 swap.job = reply["job"].as_str().map(str::to_string);
                 swap.submitted_at = Some(now);
             }

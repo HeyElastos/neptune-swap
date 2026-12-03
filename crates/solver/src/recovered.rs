@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use evm_htlc::{hex, parse_word, Word, HTLC_ADDRESS};
-use intents_protocol::{NPT_FEE, NPT_SETTLED_DEPTH};
+use intents_protocol::NPT_SETTLED_DEPTH;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -101,7 +101,7 @@ impl Recovered {
                 if self.settled_npt(&spent) {
                     self.done = true;
                 } else if spent["spent"] != true && now * 1000 >= refund_after_ms && due {
-                    c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
+                    c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": intents_protocol::npt_refund_fee(now * 1000, refund_after_ms) }))?;
                     self.asked_at = Some(now);
                     self.line = "NPT refund submitted".into();
                 }

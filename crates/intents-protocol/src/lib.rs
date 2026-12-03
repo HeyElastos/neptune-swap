@@ -77,8 +77,12 @@ pub const NEPTUNE_SETTLE_SECS: u64 = 2 * 3600;
 /// block counted) before the receiver locks anything. One depth for every amount: a depth
 /// that grows with the amount is still to be designed (PLAN.md, "Faster swaps").
 pub const NPT_MIN_DEPTH: u64 = 6;
-/// NPT fee per Neptune transaction of a swap (lock, claim or refund), app and solver alike.
-pub const NPT_FEE: &str = "0.05";
+/// NPT fee per Neptune transaction of a swap (lock, claim, refund), app and solver alike: a
+/// composer's default price for one leaf of a block's SWBF update tree (neptune-core
+/// `min_fee_per_swbf_leaf`, 0.2), which is all a swap transaction's inputs add (up to 38 inputs
+/// a leaf). Inputs below the block's proving floor ride free; a block whose tree is proven
+/// already takes each transaction only at that price, so a lower fee can be passed over.
+pub const NPT_FEE: &str = "0.2";
 
 /// The fee of an NPT claim, rising as the lock's refund time (`deadline_ms`) nears: in a full
 /// block a claim at the plain fee can be passed over, and a late claim must land first.
@@ -86,8 +90,19 @@ pub fn npt_claim_fee(now_ms: u64, deadline_ms: u64) -> &'static str {
     let left = deadline_ms.saturating_sub(now_ms) / 1000;
     match left {
         l if l > 2 * 3600 => NPT_FEE,
-        l if l > 3600 => "0.1",
-        l if l > 1800 => "0.25",
+        l if l > 3600 => "0.3",
+        l if l > 1800 => "0.4",
+        _ => NPT_MAX_FEE,
+    }
+}
+
+/// The fee of an NPT refund (or a spend back), rising with the time since it could first go
+/// out (`opened_ms`): from then a claim may race it, and one sent again must outbid the last.
+pub fn npt_refund_fee(now_ms: u64, opened_ms: u64) -> &'static str {
+    let since = now_ms.saturating_sub(opened_ms) / 1000;
+    match since {
+        s if s < 3600 => NPT_FEE,
+        s if s < 2 * 3600 => "0.3",
         _ => NPT_MAX_FEE,
     }
 }

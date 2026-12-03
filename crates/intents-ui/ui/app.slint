@@ -905,7 +905,7 @@ component WalletCard inherits VerticalLayout {
         spacing: Sp.m;
         // Equal halves, whatever is typed.
         Field { label: "Amount (NPT)"; placeholder: "0"; text <=> root.send-amount; horizontal-stretch: 1; preferred-width: 0px; }
-        Field { label: "Fee (NPT)"; placeholder: "0.05"; text <=> root.send-fee; horizontal-stretch: 1; preferred-width: 0px; }
+        Field { label: "Fee (NPT)"; placeholder: "0.2"; text <=> root.send-fee; horizontal-stretch: 1; preferred-width: 0px; }
     }
     if root.state == "send": HorizontalLayout {
         alignment: end;
@@ -1141,7 +1141,7 @@ export component AppWindow inherits Window {
     in-out property <string> wallet-import-height;
     in-out property <string> wallet-send-to;
     in-out property <string> wallet-send-amount;
-    in-out property <string> wallet-send-fee: "0.05";
+    in-out property <string> wallet-send-fee: "0.2";
     in property <string> wallet-send-summary;
     in property <string> wallet-notice;
     in property <[ActivityRow]> wallet-activity;

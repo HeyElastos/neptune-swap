@@ -389,11 +389,21 @@ fn a_neptune_key_must_be_a_digest() {
 #[test]
 fn a_claim_pays_more_as_its_deadline_nears() {
     let h = 3_600_000;
+    assert_eq!(crate::NPT_FEE, "0.2", "a composer's default price for the one SWBF leaf a swap transaction adds");
     assert_eq!(crate::npt_claim_fee(0, 3 * h), crate::NPT_FEE);
-    assert_eq!(crate::npt_claim_fee(0, 2 * h), "0.1");
-    assert_eq!(crate::npt_claim_fee(0, h), "0.25");
+    assert_eq!(crate::npt_claim_fee(0, 2 * h), "0.3");
+    assert_eq!(crate::npt_claim_fee(0, h), "0.4");
     assert_eq!(crate::npt_claim_fee(0, h / 2), "0.5");
     assert_eq!(crate::npt_claim_fee(5 * h, h), "0.5", "past it: the most");
+}
+
+#[test]
+fn a_refund_pays_more_the_longer_it_is_open() {
+    let h = 3_600_000;
+    assert_eq!(crate::npt_refund_fee(h, h), crate::NPT_FEE);
+    assert_eq!(crate::npt_refund_fee(0, h), crate::NPT_FEE, "before it opens: the plain fee");
+    assert_eq!(crate::npt_refund_fee(2 * h + 1, h), "0.3");
+    assert_eq!(crate::npt_refund_fee(9 * h, h), crate::NPT_MAX_FEE);
 }
 
 #[test]

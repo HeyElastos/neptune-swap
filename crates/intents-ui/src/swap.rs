@@ -862,8 +862,10 @@ impl Swap {
     // --- refunds, endings, time ---------------------------------------------------------
 
     /// The provider request that takes the NPT back (`htlc_refund`).
-    pub fn npt_refund_request(&self) -> Result<Value, String> {
-        Ok(json!({ "swap_id": self.swap_id.clone().ok_or("no NPT lock of yours")?, "fee": NPT_FEE, "background": true }))
+    /// Its fee rises with the time since the refund opened (`npt_refund_fee`).
+    pub fn npt_refund_request(&self, now: u64) -> Result<Value, String> {
+        let fee = intents_protocol::npt_refund_fee(now * 1000, self.neptune_refund_ms.or(self.asked_refund_ms).unwrap_or(0));
+        Ok(json!({ "swap_id": self.swap_id.clone().ok_or("no NPT lock of yours")?, "fee": fee, "background": true }))
     }
 
     pub fn evm_refund_tx(&self) -> Result<Tx, String> {

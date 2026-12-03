@@ -702,7 +702,8 @@ impl Deal {
                     }
                     // Made impossible (an input spent back); the deal ends only once that
                     // spend is settled: a lock held back by a node could still land.
-                    let cancel = c.neptune.call("htlc_cancel", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
+                    let fee = intents_protocol::npt_refund_fee(now * 1000, self.neptune_refund_ms + NPT_NEVER_LANDED_MS);
+                    let cancel = c.neptune.call("htlc_cancel", json!({ "swap_id": swap_id, "fee": fee }))?;
                     if cancel["input_spent"] == true {
                         if cancel["depth"].as_u64().unwrap_or(0) >= NPT_SETTLED_DEPTH {
                             self.stage = Stage::Failed;
@@ -726,7 +727,7 @@ impl Deal {
                     self.line = if spent["by_claim"] == true { "the user claimed the NPT".into() } else { "NPT refund found on chain".into() };
                     return Ok(None);
                 }
-                c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
+                c.neptune.call("htlc_refund", json!({ "swap_id": swap_id, "fee": intents_protocol::npt_refund_fee(now * 1000, self.neptune_refund_ms) }))?;
                 self.submitted = Some((now, false));
                 self.stage = Stage::Settling;
                 self.line = "the user never locked; NPT refund submitted".into();

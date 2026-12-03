@@ -994,7 +994,9 @@ mod tests {
     #[test]
     fn a_lock_whose_job_was_lost_in_a_restart_is_made_again() {
         let node = ChainNode::new();
-        node.mine(2);
+        // Enough blocks first that the coin lands past the first batch of 8 AOCL leaves, which
+        // the lowered barrier (index 0) would still make lustrate.
+        node.mine(8);
         node.pay(&[(&crate::wallet::test_chain::first_key(), 3)]);
         node.mine(1);
         node.lift_barrier();
