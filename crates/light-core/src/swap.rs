@@ -253,13 +253,24 @@ impl LightWallet {
         refund_index: u64,
         basis: crate::send::SpendBasis,
         now_ms: u64,
+        again: Option<&HtlcNote>,
         records: impl FnOnce(&HtlcNote) -> Result<Vec<Announcement>>,
     ) -> Result<(TransactionDetails, HtlcNote)> {
         let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index) };
         let utxo = Utxo::new_native_currency(htlc.program().hash(), plan.amount);
-        let receiver_preimage: Digest = rand::random();
-        let height = BlockHeight::from(basis.height);
-        let sender_randomness = self.entropy.generate_sender_randomness(height, receiver_preimage.hash());
+        // A lock made again is the very same coin: whichever of the two transactions lands,
+        // the note both sides hold finds it.
+        let (receiver_preimage, sender_randomness) = match again {
+            Some(note) => {
+                ensure!(note.utxo == utxo && note.hash_lock == hex(&hash_lock) && note.refund_after_ms == refund_after_ms, "a lock made again must be the same lock");
+                (note.receiver_preimage, note.sender_randomness)
+            }
+            None => {
+                let receiver_preimage: Digest = rand::random();
+                let height = BlockHeight::from(basis.height);
+                (receiver_preimage, self.entropy.generate_sender_randomness(height, receiver_preimage.hash()))
+            }
+        };
         let note = HtlcNote {
             hash_lock: hex(&hash_lock),
             refund_after_ms,

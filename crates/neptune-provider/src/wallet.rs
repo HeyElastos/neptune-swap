@@ -47,7 +47,8 @@ pub trait Node {
 enum JobState {
     Proving,
     Sent { recorded: bool },
-    Failed(String),
+    /// Failed; `unsent`: known never to have reached the node.
+    Failed { message: String, unsent: bool },
 }
 
 struct Job {
@@ -512,7 +513,7 @@ impl Wallets {
     pub fn send(&self, network_id: &str, network: Network, to: &str, amount: &str, fee: &str, now_ms: u64, node: &dyn Node) -> Result<Value> {
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
         self.catch_up(network_id, &mut wallet, node)?;
-        let plan = plan_around(&wallet, node, vec![], amount, fee, now_ms)?;
+        let plan = plan_around(&wallet, node, self.unlanded_lock_inputs(network_id, &wallet), amount, fee, now_ms)?;
         let basis = match wallet.own_basis(&plan) {
             Some(own) => own,
             None => wallet.node_basis(
@@ -526,7 +527,10 @@ impl Wallets {
             bail!("a payment is still being proven; wait for it first");
         }
         let (details, built) = wallet.build_payment(to, &plan, basis, now_ms)?;
-        // The change key index moved on: keep it, so no later payment reuses it.
+        // The change key index moved on: keep it, so no later payment reuses it. Its coins
+        // are held from any other transaction while it is proven and until a block spends
+        // them (or it is known never to have gone out).
+        wallet.record_pending(&plan, now_ms);
         self.save_state(network_id, &wallet)?;
 
         let reply = json!({ "sent": amount.trim(), "fee": fee.trim(), "inputs": built.inputs, "change": built.change, "proofs": proofs });
@@ -555,8 +559,8 @@ impl Wallets {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit_witness(witness, network, job_node.as_ref())));
             *job_state.lock().unwrap_or_else(|e| e.into_inner()) = match outcome {
                 Ok(Ok(())) => JobState::Sent { recorded: false },
-                Ok(Err(e)) => JobState::Failed(format!("{e:#}")),
-                Err(_) => JobState::Failed("the proving thread stopped".into()),
+                Ok(Err(e)) => JobState::Failed { unsent: e.is::<Unsent>(), message: format!("{e:#}") },
+                Err(_) => JobState::Failed { message: "the proving thread stopped".into(), unsent: false },
             };
         });
         jobs.insert(id.clone(), Job { network_id: network_id.to_string(), started_ms: now_ms, state, pending, reply });
@@ -576,7 +580,7 @@ impl Wallets {
         for job in jobs.values().filter(|j| now > j.started_ms + JOB_LIMIT_MS) {
             let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*state, JobState::Proving) {
-                *state = JobState::Failed("proving took far longer than it should; nothing is known to have been sent".into());
+                *state = JobState::Failed { message: "proving took far longer than it should; it may still be sent".into(), unsent: false };
             }
         }
     }
@@ -585,7 +589,7 @@ impl Wallets {
     pub(crate) fn job_failed(&self, id: &str) -> bool {
         let Ok(jobs) = self.jobs.lock() else { return false };
         Self::expire_jobs(&jobs);
-        jobs.get(id).is_some_and(|j| matches!(*j.state.lock().unwrap_or_else(|e| e.into_inner()), JobState::Failed(_)))
+        jobs.get(id).is_some_and(|j| matches!(*j.state.lock().unwrap_or_else(|e| e.into_inner()), JobState::Failed { .. }))
     }
 
     /// Where a payment job stands: "proving", "sent" (with what was sent) or
@@ -598,7 +602,15 @@ impl Wallets {
         let mut state = found.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(match &mut *state {
             JobState::Proving => json!({ "state": "proving" }),
-            JobState::Failed(message) => json!({ "state": "failed", "message": message }),
+            JobState::Failed { message, unsent } => {
+                // Known never to have reached the node: its coins are free again.
+                if let (true, Some(pending)) = (*unsent, &found.pending) {
+                    let mut wallet = self.load(network_id, network)?.context("no wallet")?;
+                    wallet.drop_pending(pending);
+                    self.save_state(network_id, &wallet)?;
+                }
+                json!({ "state": "failed", "message": message })
+            }
             JobState::Sent { recorded } => {
                 if !*recorded {
                     if let Some(pending) = &found.pending {
@@ -712,18 +724,32 @@ fn submit_witness(
     network: Network,
     node: &dyn Node,
 ) -> Result<()> {
-    // The tip picks the consensus rule set the proofs are made for.
-    let height = rpc::parse_height(&node.call(rpc::height_request())?)?;
+    // The tip picks the consensus rule set the proofs are made for. Everything up to the
+    // submit call is known never to have reached the node.
+    let unsent = |e: anyhow::Error| e.context(Unsent);
+    let height = rpc::parse_height(&node.call(rpc::height_request()).map_err(unsent)?).map_err(unsent)?;
     let transaction = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(light_core::send::prove_witness(witness, network, height))?;
+        .build()
+        .map_err(|e| unsent(e.into()))?
+        .block_on(light_core::send::prove_witness(witness, network, height))
+        .map_err(unsent)?;
     let rpc_transaction = light_core::neptune_rpc_api::model::wallet::transaction::RpcTransaction::try_from(transaction)
-        .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(|e| unsent(anyhow::anyhow!(e)))?;
     if !rpc::parse_submitted(&node.call(rpc::submit_transaction_request(rpc_transaction))?)? {
-        bail!("the node did not accept the transaction");
+        return Err(anyhow::anyhow!("the node did not accept the transaction").context(Unsent));
     }
     Ok(())
+}
+
+/// Marks an error after which the transaction is known not to be at the node.
+#[derive(Debug)]
+struct Unsent;
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was sent")
+    }
 }
 
 /// Starts `wallet` after block `from_height - 1`, or with a height of 0 or 1

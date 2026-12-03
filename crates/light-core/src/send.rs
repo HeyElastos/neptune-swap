@@ -59,6 +59,9 @@ pub fn parse_amount(text: &str) -> Result<NativeCurrencyAmount> {
     Ok(amount)
 }
 
+/// How long a pending payment keeps its coins from other transactions (ms).
+pub const PENDING_HOLD_MS: u64 = 24 * 3_600_000;
+
 impl LightWallet {
     /// Picks unspent coins, largest first, that are spendable at `now_ms`
     /// and together cover `amount + fee`.
@@ -70,7 +73,10 @@ impl LightWallet {
     /// (the pending payments' and `avoid`): two transactions never plan the same coin.
     pub fn plan_spend_avoiding(&self, amount: &str, fee: &str, now_ms: u64, avoid: &[Digest]) -> Result<SpendPlan> {
         let (amount, fee) = (parse_amount(amount)?, parse_amount(fee)?);
-        let busy = |c: &Coin| avoid.contains(&c.index_set_hash) || self.state.pending.iter().any(|p| p.coins.contains(&c.index_set_hash));
+        // A pending payment holds its coins for a day at most: one the node dropped never
+        // keeps them for good.
+        let held = |p: &crate::history::PendingSend| now_ms < p.time_ms.saturating_add(PENDING_HOLD_MS);
+        let busy = |c: &Coin| avoid.contains(&c.index_set_hash) || self.state.pending.iter().any(|p| held(p) && p.coins.contains(&c.index_set_hash));
         ensure!(amount.is_positive(), "send a positive amount");
         let needed = amount + fee;
         let now = Timestamp::millis(now_ms);
@@ -110,6 +116,25 @@ impl LightWallet {
             .filter(|c| crate::index_set_of(c).aocl_range().map_or(true, |(low, _)| low <= barrier))
             .map(|c| c.index_set_hash)
             .collect()
+    }
+
+    /// Exactly the coins `coins` (index-set hashes) for `amount` plus `fee`: how a lock that
+    /// may have gone out is made again, so at most one of the two can land. `None` when one
+    /// of them is no longer unspent in this wallet (a transaction spending it landed).
+    pub fn plan_coins(&self, coins: &[Digest], amount: &str, fee: &str) -> Result<Option<SpendPlan>> {
+        let (amount, fee) = (parse_amount(amount)?, parse_amount(fee)?);
+        ensure!(!coins.is_empty(), "no coins named");
+        let mut chosen = vec![];
+        for hash in coins {
+            match self.state.coins.iter().position(|c| c.index_set_hash == *hash && c.spent_height.is_none()) {
+                Some(i) => chosen.push(i),
+                None => return Ok(None),
+            }
+        }
+        let total = chosen.iter().fold(NativeCurrencyAmount::coins(0), |t, &i| t + self.state.coins[i].utxo.get_native_currency_amount());
+        ensure!(total >= amount + fee, "those coins no longer cover the amount and fee");
+        let index_sets = chosen.iter().map(|&i| index_set_of(&self.state.coins[i])).collect();
+        Ok(Some(SpendPlan { coins: chosen, index_sets, amount, fee }))
     }
 
     /// Spends the one unspent coin whose index set hashes to `index_set_hash`, whole, less

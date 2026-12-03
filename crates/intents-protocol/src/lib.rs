@@ -88,9 +88,15 @@ pub fn npt_claim_fee(now_ms: u64, deadline_ms: u64) -> &'static str {
         l if l > 2 * 3600 => NPT_FEE,
         l if l > 3600 => "0.1",
         l if l > 1800 => "0.25",
-        _ => "0.5",
+        _ => NPT_MAX_FEE,
     }
 }
+/// The highest fee a claim, refund or spend back pays (the claim fee nearest its deadline):
+/// what pays only the wallet itself is never made to give its amount to the miner.
+pub const NPT_MAX_FEE: &str = "0.5";
+/// Blocks below the tip a lock is searched from: a block replaced after it was sent may put
+/// it lower.
+pub const NPT_SEARCH_BACK: u64 = 20;
 /// Neptune blocks under a claim or refund before it counts as done.
 pub const NPT_SETTLED_DEPTH: u64 = 3;
 /// A party's own NPT lock that its node never saw on chain counts as never landed once that

@@ -286,13 +286,20 @@ fn a_pending_payment_clears_when_its_coins_are_spent() {
     w.record_pending(&plan, 123);
     assert_eq!(w.history()[0].pending, true);
     assert_eq!(w.history()[0].amount, "2.05");
-
+    // Its coin is held from other payments, for a day at most; the very coins can still be
+    // planned (a lock made again).
+    assert!(w.plan_spend("1", "0.05", 200).is_err());
+    assert!(w.plan_spend("1", "0.05", 123 + send::PENDING_HOLD_MS).is_ok());
     let coin = w.state().coins[0].clone();
+    assert!(w.plan_coins(&[coin.index_set_hash], "2", "0.05").unwrap().is_some());
+    assert!(w.plan_coins(&[coin.index_set_hash], "7", "0.05").is_err(), "more than the coins hold");
+
     let spend = RemovalRecord { absolute_indices: index_set_of(&coin), target_chunks: ChunkDictionary::default() };
     let b2 = block_after(&b1, vec![], vec![spend], vec![]);
     w.apply_blocks(vec![rpc(&b2)]).unwrap();
     assert!(w.state().pending.is_empty());
     assert!(!w.history()[0].pending);
+    assert!(w.plan_coins(&[coin.index_set_hash], "2", "0.05").unwrap().is_none(), "spent: the first went out");
 }
 
 #[test]

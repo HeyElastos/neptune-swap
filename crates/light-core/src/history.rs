@@ -186,6 +186,11 @@ impl LightWallet {
         }
     }
 
+    /// Forgets a pending payment known never to have reached the node.
+    pub fn drop_pending(&mut self, pending: &PendingSend) {
+        self.state.pending.retain(|p| p != pending);
+    }
+
     /// Drops pending payments whose coins a block has spent: they show as sent.
     pub(crate) fn prune_pending(&mut self) {
         let by_index_set = &self.by_index_set;

@@ -304,7 +304,7 @@ impl Deal {
                 self.line = "accepted; waiting for the user's NPT lock".into();
                 return Ok(None);
             }
-            self.from_height = c.neptune.tip()?;
+            self.from_height = c.neptune.tip()?.saturating_sub(intents_protocol::NPT_SEARCH_BACK);
             // Where the user's EVM lock is searched from: its own `Locked` log counts its depth.
             self.evm_from_block = Some(c.evm.block_number()?);
             self.neptune_refund_ms = (now_secs() + self.quote.body.neptune_lock_secs) * 1000;
