@@ -32,7 +32,7 @@ use evm_signer::{Node, Wallet};
 use intents_protocol::{decode, open, seal, Accept, Amount, Asset, DidKey, EvmLocked, Intent, Net, NptLocked, Offer, Signed, PROTOCOL_VERSION};
 use serde::Deserialize;
 use solver::carrier::Carrier;
-use solver::deal::{matches, now_secs, Chains, Deal, Stage};
+use solver::deal::{matches, now_secs, Chains, Deal};
 use solver::neptune::Provider;
 
 #[derive(Deserialize)]
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     // Finished deals' intent digests, until the intent expires: a replay opens no new deal.
     let mut finished: HashMap<String, u64> = HashMap::new();
     for deal in Deal::load(&neptune)? {
-        if matches!(deal.stage, Stage::Done | Stage::Failed) {
+        if deal.finished() {
             finished.insert(deal.intent_digest().to_string(), deal.intent_expires_at());
         } else {
             println!("resuming deal {}…: {}", &deal.intent_digest()[..12], deal.line);
@@ -267,7 +267,7 @@ fn main() -> Result<()> {
         deals.retain(|digest, deal| {
             // Forgotten only once its finished record is kept: else saved again next pass.
             let kept = serde_json::to_value(&*deal).ok().is_some_and(|r| saved.get(digest) == Some(&r));
-            let done = matches!(deal.stage, Stage::Done | Stage::Failed) && kept;
+            let done = deal.finished() && kept;
             if done {
                 saved.remove(digest);
                 finished.insert(digest.clone(), deal.intent_expires_at());

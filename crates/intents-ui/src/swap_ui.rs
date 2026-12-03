@@ -574,8 +574,10 @@ async fn post_premium(state: &Shared, swap: &mut Swap, network: &str, token: &st
     let account = account_for(state, swap)?;
     swap.premium_sent = Some(now);
     save(token, network, swap).await?;
-    // Broadcast only: whether it landed is read from the contract on the next pass.
-    evm_leg::broadcast(ns, &account, &evm_leg::post_premium_tx(&id, swap.premium(), lock_by), token, waiting, None).await.map_err(evm_leg::SendError::message)?;
+    waiting("Post the swap premium: approve it in the Wallet app…".into());
+    // Asked in the background, so the Wallet prompt holds up no other step; whether it landed
+    // is read from the contract on a later pass.
+    broadcast_in_background(ns, account, evm_leg::post_premium_tx(&id, swap.premium(), lock_by), token);
     Ok(())
 }
 
@@ -591,8 +593,18 @@ async fn premium_back(state: &Shared, swap: &mut Swap, network: &str, token: &st
     let account = account_for(state, swap)?;
     swap.premium_back_sent = Some(now);
     save(token, network, swap).await?;
-    evm_leg::broadcast(ns, &account, &evm_leg::premium_back_tx(&id, &poster), token, waiting, None).await.map_err(evm_leg::SendError::message)?;
+    waiting("Take back the swap premium: approve it in the Wallet app…".into());
+    broadcast_in_background(ns, account, evm_leg::premium_back_tx(&id, &poster), token);
     Ok(())
+}
+
+/// Asks Wallet for `tx` and broadcasts it, in the background: the step that asks goes on at
+/// once. Its outcome is read from the chain, never from this task.
+fn broadcast_in_background(ns: &str, account: Account, tx: evm_leg::Tx, token: &str) {
+    let (ns, token) = (ns.to_string(), token.to_string());
+    crate::spawn(async move {
+        let _ = evm_leg::broadcast(&ns, &account, &tx, &token, &|_: String| {}, None).await;
+    });
 }
 
 /// One pass over a swap's current step. `mine` are the messages sealed to it.
@@ -1032,7 +1044,7 @@ async fn step(
             }
         }
         Step::RefundingNpt => {
-            // Once the refund is under way, so a Wallet prompt never holds it up.
+            // Once the refund is under way; the prompt runs in the background.
             if let (true, true, Some(chain_now)) = (swap.premium() != 0, swap.submitted_at.is_some(), chain_now) {
                 if let Err(e) = premium_back(state, swap, network, token, chain_now, now, &waiting).await {
                     swap.line = format!("Premium: {e}");

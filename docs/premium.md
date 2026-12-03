@@ -52,7 +52,8 @@ Before premiums, a side that made its Base lock and kept quiet about it only hur
 With a bound premium, a lock nobody claims refunds *with the premium* to its maker. So
 neither side waits for the other's `evm_locked` notice alone: each reads the lock the
 premium names, by its id, from the chain on every pass, and goes on to check and claim it as
-soon as it is there.
+soon as it is there. A notice is taken only when it names that same id: one naming any other
+lock is refused, so it can never draw a side away from the real lock.
 
 ## The Base lock's terms are fixed in advance
 
@@ -82,10 +83,13 @@ accepting and refuses a quote that asks the user for more than `MAX_PREMIUM_WEI`
 | Posted | by the app while it waits for the solver's lock, through Wallet | by the solver once its NPT lock is asked for |
 | Checked before the Base lock | by the solver (`premium_view`): amount, `lockBy`, unbound | by the app: the same |
 | Not there in time | the solver locks nothing; the user refunds its NPT | the app locks nothing; the solver refunds its NPT |
-| Taken back when unbound | by the app while it refunds its NPT, once the refund is under way (a Wallet prompt at most hourly) | by the solver in every step until the deal ends |
+| Taken back when unbound | by the app while it refunds its NPT, once the refund is under way (a Wallet prompt in the background, at most hourly) | by the solver in every step; a finished deal is kept until nothing of its premium is left |
 
 The solver locks (and sends a lock again) only while 5 minutes are left before `lockBy`, and
-keeps each lock it sends before sending it, so a restart never gives up a lock in flight. The app locks until `lockBy`
+keeps each lock it sends before sending it, so a restart never gives up a lock in flight. A
+lock still pending past that cutoff is replaced by a transfer to itself, so it can neither land
+late, unbound, nor hold the wallet's later transactions behind it (an ETH lock; a token lock's
+nonce is not kept). The app locks until `lockBy`
 itself (the chain's least lock time still left); a Wallet approval that takes long can land
 the lock after it, which leaves the premium unbound (it then goes back to its poster) and the
 swap otherwise as it was. The bound-and-claimed path is tested end to end both ways on the

@@ -312,7 +312,11 @@ impl Swap {
         // longer than this app allows, whatever the protocol's limit.
         // Getting NPT, the user's Base lock refunds the chain's gap before the trader's NPT lock,
         // which refunds no later than the quote says (checked when it is found).
-        let held = if self.gives_npt { quote.body.neptune_lock_secs } else { quote.body.neptune_lock_secs.saturating_sub(self.other().gap_secs()) };
+        let held = if self.gives_npt {
+            quote.body.neptune_lock_secs
+        } else {
+            (quote.body.neptune_lock_secs + ACCEPT_DELAY_SECS).saturating_sub(self.other().gap_secs())
+        };
         let most = if self.gives_npt { MAX_NPT_LOCK_SECS } else { MAX_OTHER_LOCK_SECS };
         if held > most {
             return Err(format!("The trader's quote would lock your coins for {} hours; this app allows {} at most.", held.div_ceil(3600), most / 3600));
@@ -501,6 +505,12 @@ impl Swap {
         let locked: Decoded<EvmLocked> = decode(bytes, now, self.net()).map_err(|e| e.to_string())?;
         locked.body.answers(&locked.signer, &self.accept_msg()?, &self.quote()?).map_err(|e| e.to_string())?;
         evm_leg::check_named_contract(&locked.body.contract)?;
+        // Only the lock the agreed terms give: a notice naming another can never draw the app
+        // away from the real one (which would then refund with the user's premium).
+        let named = parse_word(&locked.body.id).ok_or("lock id")?;
+        if named != self.premium_terms()?.0 {
+            return Err("The trader named a lock other than the one the agreed terms give.".into());
+        }
         self.evm_id = Some(locked.body.id);
         self.step = Step::CheckEvmLock;
         self.line = "The trader locked on Base; checking it on the chain.".into();
@@ -1082,7 +1092,12 @@ mod tests {
         // A lock in another contract is refused, the swap contract's is checked on chain.
         let elsewhere = EvmLocked { v: PROTOCOL_VERSION, deal: accept.digest.clone(), contract: "cc".repeat(20), id: "ab".repeat(32) };
         assert!(swap.on_evm_locked(&solver_says(&elsewhere, &swap), NOW).unwrap_err().contains("another contract"));
-        let here = EvmLocked { contract: no0x(&evm_htlc::HTLC_ADDRESS), ..elsewhere };
+        // In the swap contract but not the lock the agreed terms give: refused too (a notice
+        // can never draw the app away from the real lock).
+        let other = EvmLocked { contract: no0x(&evm_htlc::HTLC_ADDRESS), ..elsewhere };
+        assert!(swap.on_evm_locked(&solver_says(&other, &swap), NOW).unwrap_err().contains("agreed terms"));
+        let planned = hex(&swap.premium_terms().unwrap().0)[2..].to_string();
+        let here = EvmLocked { id: planned, ..other };
         swap.on_evm_locked(&solver_says(&here, &swap), NOW).unwrap();
         let mut view = LockView {
             sender: SOLVER_EVM,

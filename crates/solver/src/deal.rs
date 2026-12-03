@@ -132,6 +132,14 @@ pub struct Deal {
     premium_sent: Option<u64>,
     #[serde(default)]
     premium_back_sent: Option<u64>,
+    /// The solver gives NPT: nothing of its premium is left to take back (settled, bound to
+    /// the user's lock, or never posted and now never can be). A finished deal is kept until then.
+    #[serde(default)]
+    premium_done: bool,
+    /// The solver gives EVM: its lock, still pending past the premium's cutoff, was replaced by
+    /// a transfer to itself (so it cannot land late, unbound, or hold later transactions up).
+    #[serde(default)]
+    lock_cancelled: bool,
     pub line: String,
 }
 
@@ -237,6 +245,8 @@ impl Deal {
             last_sent: None,
             premium_sent: None,
             premium_back_sent: None,
+            premium_done: false,
+            lock_cancelled: false,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -269,6 +279,13 @@ impl Deal {
     /// notice says, so a notice can never stretch the price the solver quoted.
     fn npt_lock_deadline(&self) -> u64 {
         self.quote.body.expires_at.saturating_sub(QUOTE_SECS) + NEPTUNE_SETTLE_SECS
+    }
+
+    /// Done or failed, with nothing of a premium of ours left to take back: the daemon may
+    /// forget the deal.
+    pub fn finished(&self) -> bool {
+        let premium_left = self.solver_gives_npt() && self.quote.body.premium.units() != 0 && self.premium_sent.is_some() && !self.premium_done;
+        matches!(self.stage, Stage::Done | Stage::Failed) && !premium_left
     }
 
     pub fn intent_digest(&self) -> &str {
@@ -483,8 +500,26 @@ impl Deal {
                 self.line = "EVM lock sent; waiting for it to land".into();
                 return Ok(None);
             }
-            Some(_) if self.quote.body.premium.units() != 0 && chain_now + PREMIUM_LAND_SECS > premium_lock_by(self.intent.body.other_chain(), self.evm_refund_after) => {
-                self.line = "EVM lock sent; too late to send it again for the premium; watching for it".into();
+            Some((_, earlier)) if self.quote.body.premium.units() != 0 && chain_now + PREMIUM_LAND_SECS > premium_lock_by(self.intent.body.other_chain(), self.evm_refund_after) => {
+                // Too late to land for the premium. A lock still pending could land late,
+                // unbound, and holds the wallet's later transactions behind it: its nonce is
+                // taken by a transfer to ourselves instead. (A token lock has no nonce kept.)
+                if let Some((nonce, gas)) = earlier {
+                    let count = c.evm.call("eth_getTransactionCount", json!([hex(&c.wallet.address), "latest"]))?;
+                    let used = evm_signer::quantity(&count)? > u128::from(nonce);
+                    if used && self.lock_cancelled {
+                        self.stage = Stage::Failed;
+                        self.line = "our EVM lock was replaced before it landed; nothing is locked".into();
+                        return Ok(None);
+                    }
+                    if !used && !self.lock_cancelled {
+                        let signed = c.evm.sign_replacing(c.wallet, &c.wallet.address, 0, vec![], Some((nonce, gas)))?;
+                        self.lock_cancelled = true;
+                        self.save(c)?;
+                        let _ = c.evm.send_raw(&signed.raw);
+                    }
+                }
+                self.line = "EVM lock too late for the premium; replacing it, watching for it".into();
                 return Ok(None);
             }
             Some((_, earlier)) => earlier,
@@ -533,7 +568,11 @@ impl Deal {
         ensure!(!self.claim_sent, "our claim went out; the lock is kept");
         locked.body.answers(&locked.signer, self.accept()?, &self.quote)?;
         ensure!(parse_address(&locked.body.contract) == Some(HTLC_ADDRESS), "not the swap contract");
-        self.evm_id = Some(parse_word(&locked.body.id).context("lock id")?);
+        // Only the lock the agreed terms give: a notice naming another can never draw the
+        // solver away from the real one (which would then refund with our premium).
+        let id = parse_word(&locked.body.id).context("lock id")?;
+        ensure!(id == self.user_lock_id()?.0, "not the lock the agreed terms give");
+        self.evm_id = Some(id);
         self.stage = Stage::ClaimEvm;
         self.line = "the user locked on the EVM chain; checking".into();
         Ok(())
@@ -561,6 +600,12 @@ impl Deal {
         let premium = premium_view(c.evm, &id, &c.wallet.address)?;
         let chain_now = c.evm.now()?;
         let due = |at: Option<u64>| at.is_none_or(|at| now_secs() >= at + PREMIUM_RESEND_SECS);
+        // Nothing left to take back: settled, bound (a claim or refund of the user's lock settles
+        // it), or never posted and past the time it could be.
+        if premium.settled || premium.bound || (premium.poster == [0; 20] && chain_now > lock_by) {
+            self.premium_done = true;
+            return Ok(());
+        }
         if premium.poster == [0; 20] {
             if self.stage == Stage::AwaitEvm && chain_now < lock_by && due(self.premium_sent) && lock_view(c.evm, &id)?.sender == [0; 20] {
                 self.premium_sent = Some(now_secs());
@@ -581,7 +626,8 @@ impl Deal {
         let now = now_secs();
         // The premium never holds up a claim or refund: its errors only show. Taken back
         // whenever it is left unbound, whatever the deal does meanwhile.
-        if matches!(self.stage, Stage::AwaitEvm | Stage::ClaimEvm | Stage::Settling) && self.solver_gives_npt() && self.quote.body.premium.units() != 0 {
+        let premium_due = self.stage == Stage::AwaitEvm || (self.premium_sent.is_some() && self.stage != Stage::Quoted);
+        if premium_due && self.solver_gives_npt() && self.quote.body.premium.units() != 0 && !self.premium_done {
             if let Err(e) = self.drive_premium(c) {
                 self.line = format!("premium: {e:#}");
             }
@@ -1023,6 +1069,8 @@ mod tests {
             last_sent: None,
             premium_sent: Some(4),
             premium_back_sent: None,
+            premium_done: false,
+            lock_cancelled: false,
             line: "EVM locked".into(),
         }
     }
