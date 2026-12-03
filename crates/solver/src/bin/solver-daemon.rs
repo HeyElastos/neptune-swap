@@ -31,6 +31,7 @@ use ed25519_dalek::SigningKey;
 use evm_signer::{Node, Wallet};
 use intents_protocol::{decode, open, seal, Accept, Amount, Asset, DidKey, EvmLocked, Intent, Net, NptLocked, Offer, Signed, PROTOCOL_VERSION};
 use serde::Deserialize;
+use serde_json::json;
 use solver::carrier::Carrier;
 use solver::deal::{matches, now_secs, Chains, Deal};
 use solver::neptune::Provider;
@@ -142,7 +143,7 @@ fn main() -> Result<()> {
     let mut met = Instant::now() - Duration::from_secs(PEERS_SECS);
     let mut deals: HashMap<String, Deal> = HashMap::new();
     // Finished deals' intent digests, until the intent expires: a replay opens no new deal.
-    let mut finished: HashMap<String, u64> = HashMap::new();
+    let mut finished: HashMap<String, u64> = load_finished(&neptune);
     for deal in Deal::load(&neptune)? {
         if deal.finished() {
             finished.insert(deal.intent_digest().to_string(), deal.intent_expires_at());
@@ -163,6 +164,7 @@ fn main() -> Result<()> {
         Ok(npt) => println!("solver {me}\n  NPT {npt} · EVM {}", evm_htlc::hex(&wallet.address)),
         Err(e) => eprintln!("solver {me}: the NPT balance is unknown ({e:#}); open deals are driven anyway"),
     }
+    let mut finished_kept = finished.clone();
     // What the journal holds for each deal: a deal that changed is kept again.
     let mut saved: HashMap<String, serde_json::Value> = HashMap::new();
     let mut first_pass = true;
@@ -296,9 +298,26 @@ fn main() -> Result<()> {
             !done
         });
         finished.retain(|_, expires_at| *expires_at > now_secs());
+        if finished != finished_kept {
+            match save_finished(&chains, &finished) {
+                Ok(()) => finished_kept = finished.clone(),
+                Err(e) => eprintln!("keeping the finished intents: {e:#}"),
+            }
+        }
         first_pass = false;
         std::thread::sleep(Duration::from_secs(3));
     }
+}
+
+fn load_finished(neptune: &Provider) -> HashMap<String, u64> {
+    let Ok(list) = neptune.call("swap_list", json!({})) else { return HashMap::new() };
+    solver::deal::finished_from(&list["swaps"][solver::deal::FINISHED_RECORD], now_secs())
+}
+
+fn save_finished(chains: &Chains, finished: &HashMap<String, u64>) -> anyhow::Result<()> {
+    let record = solver::deal::finished_record(finished, QUOTES_PER_MINUTE * 60);
+    chains.neptune.call("swap_save", json!({ "id": solver::deal::FINISHED_RECORD, "record": record }))?;
+    Ok(())
 }
 
 thread_local! {
@@ -370,7 +389,8 @@ fn handle(
     if let Ok(intent) = decode::<Intent>(plain, now, net) {
         // An intent seen before (resent, or replayed) never replaces its deal, which would drop
         // the deal's locks and keys mid-swap, nor opens a second one once it is finished.
-        if deals.contains_key(&intent.digest) || finished.contains_key(&intent.digest) || deals.values().any(|d| d.user == intent.signer.to_string()) {
+        let prefix = intent.digest.get(..solver::deal::FINISHED_PREFIX).unwrap_or(&intent.digest);
+        if deals.contains_key(&intent.digest) || finished.contains_key(&intent.digest) || finished.contains_key(prefix) || deals.values().any(|d| d.user == intent.signer.to_string()) {
             return Ok(());
         }
         anyhow::ensure!(deals.len() < OPEN_DEALS_MAX, "too many open deals; not quoting");

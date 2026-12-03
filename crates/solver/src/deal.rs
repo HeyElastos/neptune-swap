@@ -314,8 +314,9 @@ impl Deal {
         let records = list["swaps"].as_object().context("no journal")?;
         Ok(records
             .iter()
-            // Locks found by a restore are kept beside the deals (`recovered`).
-            .filter(|(_, r)| r.get("recovered").is_none())
+            // Locks found by a restore are kept beside the deals (`recovered`), and so are the
+            // finished intents' digests (`finished_intents`).
+            .filter(|(_, r)| r.get("recovered").is_none() && r.get("finished_intents").is_none())
             .filter_map(|(id, r)| serde_json::from_value::<Self>(r.clone()).map_err(|e| eprintln!("journal record {id} is not a deal: {e}")).ok())
             .map(|mut deal| {
                 // A record of an earlier daemon that fixed its EVM refund time may have its lock
@@ -991,6 +992,28 @@ pub fn endpoint_chain(chain_id: u64) -> Option<Chain> {
     }
 }
 
+/// The journal record of finished intents' digests (a prefix of each, with its expiry): a
+/// replayed intent opens no new deal until it expires, however the journal prunes finished
+/// deals and across restarts.
+pub const FINISHED_RECORD: &str = "finished-intents";
+/// Digest characters kept: 64 bits, far past any chance of two intents meeting in an hour.
+pub const FINISHED_PREFIX: usize = 16;
+
+/// The record for `finished` (digest → expiry), at most `max` of them: over it, the soonest to
+/// expire go first.
+pub fn finished_record(finished: &std::collections::HashMap<String, u64>, max: usize) -> Value {
+    let mut kept: Vec<(&String, &u64)> = finished.iter().collect();
+    kept.sort_by_key(|(_, e)| std::cmp::Reverse(**e));
+    kept.truncate(max);
+    let map: serde_json::Map<String, Value> = kept.into_iter().map(|(d, e)| (d.get(..FINISHED_PREFIX).unwrap_or(d).to_string(), json!(e))).collect();
+    json!({ "finished_intents": map })
+}
+
+/// The unexpired digests a record holds.
+pub fn finished_from(record: &Value, now: u64) -> std::collections::HashMap<String, u64> {
+    record["finished_intents"].as_object().into_iter().flatten().filter_map(|(d, e)| Some((d.clone(), e.as_u64()?))).filter(|(_, e)| *e > now).collect()
+}
+
 /// `poster`'s premium for the lock `id` (all zero when none was posted).
 pub fn premium_view(evm: &Node, id: &Word, poster: &Address) -> Result<PremiumView> {
     let data = evm_htlc::premiums(&evm_htlc::premium_key(id, poster));
@@ -1162,6 +1185,16 @@ mod tests {
         for p in [never, sent] {
             std::fs::remove_dir_all(p.data).unwrap();
         }
+    }
+
+    #[test]
+    fn finished_intents_are_kept_until_they_expire_and_bounded() {
+        let finished: std::collections::HashMap<String, u64> = (0..5u64).map(|i| (format!("{i:x}{}", "0".repeat(63)), 100 + i)).collect();
+        let record = finished_record(&finished, 3);
+        let back = finished_from(&record, 102);
+        let mut kept: Vec<_> = back.iter().map(|(d, e)| (d.len(), *e)).collect();
+        kept.sort();
+        assert_eq!(kept, [(FINISHED_PREFIX, 103), (FINISHED_PREFIX, 104)], "the latest three kept, the expired dropped on reading");
     }
 
     /// An EVM endpoint not checked yet (it did not answer at start-up) holds back no NPT
