@@ -291,6 +291,42 @@ impl SendError {
     }
 }
 
+/// Every log of the swap contract matching `topics` from `from_block` on, a page at a time.
+async fn logs(namespace: &str, topics: Value, from_block: u64, token: &str) -> Result<Vec<Value>, String> {
+    let latest = latest_block(namespace, token).await?;
+    let mut all = vec![];
+    for (start, end) in log_pages(from_block, latest) {
+        let filter = json!({ "address": hex(&HTLC_ADDRESS), "topics": topics, "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}") });
+        all.extend(read(namespace, "eth_getLogs", json!([filter]), token).await?.as_array().cloned().unwrap_or_default());
+    }
+    Ok(all)
+}
+
+/// The secret any claim under `hash_lock` published, whatever lock it claimed: how a wallet
+/// restored from its seed, with no record of the swap, finds the secret of a lock for it.
+pub async fn secret_by_hash(namespace: &str, hash_lock: &Word, from_block: u64, token: &str) -> Result<Option<Word>, String> {
+    let claimed = hex(&evm_htlc::keccak(b"Claimed(bytes32,bytes32)"));
+    let found = logs(namespace, json!([claimed]), from_block, token).await?;
+    Ok(found.iter().find_map(|log| {
+        let secret = parse_word(log["data"].as_str()?)?;
+        (evm_htlc::hash_lock(&secret) == *hash_lock).then_some(secret)
+    }))
+}
+
+/// A lock `sender` made under `hash_lock`: its id and refund time.
+pub async fn lock_by_hash(namespace: &str, sender: &Address, hash_lock: &Word, from_block: u64, token: &str) -> Result<Option<(Word, u64)>, String> {
+    let locked = hex(&evm_htlc::keccak(b"Locked(bytes32,address,address,address,uint256,bytes32,uint64)"));
+    let mut who = [0u8; 32];
+    who[12..].copy_from_slice(sender);
+    let found = logs(namespace, json!([locked, Value::Null, hex(&who)]), from_block, token).await?;
+    Ok(found.iter().find_map(|log| {
+        let id = parse_word(log["topics"].get(1)?.as_str()?)?;
+        let data = parse_hex(log["data"].as_str()?)?;
+        let (hash, refund) = (data.get(64..96)?, data.get(96..128)?);
+        (hash == hash_lock).then(|| (id, u64::from_be_bytes(refund[24..].try_into().unwrap_or_default())))
+    }))
+}
+
 /// Asks Wallet for `tx` from `account`, waits for the user's approval, then broadcasts it and
 /// returns its hash. `waiting` gets a line for the screen at each stage.
 ///

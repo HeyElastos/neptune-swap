@@ -8,6 +8,7 @@ pub mod intent;
 mod offers;
 pub mod offers_ui;
 mod qr;
+mod recover;
 pub mod swap;
 mod swap_ui;
 mod runtime;

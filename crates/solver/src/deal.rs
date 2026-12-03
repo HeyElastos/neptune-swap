@@ -241,6 +241,8 @@ impl Deal {
         let records = list["swaps"].as_object().context("no journal")?;
         Ok(records
             .iter()
+            // Locks found by a restore are kept beside the deals (`recovered`).
+            .filter(|(_, r)| r.get("recovered").is_none())
             .filter_map(|(id, r)| serde_json::from_value::<Self>(r.clone()).map_err(|e| eprintln!("journal record {id} is not a deal: {e}")).ok())
             .map(|mut deal| {
                 // A record of an earlier daemon that fixed its EVM refund time may have its lock

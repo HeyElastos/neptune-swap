@@ -175,10 +175,16 @@ impl Node {
     /// Logs of `contract` with first topic `topic0` and second topic `topic1`, from block
     /// `from` on, a page of blocks at a time: public RPCs cap the range.
     pub fn logs(&self, contract: &Address, topic0: &Word, topic1: &Word, from: u64) -> Result<Vec<LogEntry>> {
+        self.logs_where(contract, json!([hex(topic0), hex(topic1)]), from)
+    }
+
+    /// Logs of `contract` matching `topics` (as `eth_getLogs` takes them, null for any), from
+    /// block `from` on.
+    pub fn logs_where(&self, contract: &Address, topics: Value, from: u64) -> Result<Vec<LogEntry>> {
         let mut found = Vec::new();
         for (start, end) in evm_htlc::log_pages(from, self.block_number()?) {
             let filter = json!([{ "address": hex(contract), "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}"),
-                                  "topics": [hex(topic0), hex(topic1)] }]);
+                                  "topics": topics }]);
             for log in self.call("eth_getLogs", filter)?.as_array().context("logs")? {
                 found.push(LogEntry::from_json(log)?);
             }

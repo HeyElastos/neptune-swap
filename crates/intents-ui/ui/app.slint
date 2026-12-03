@@ -1070,6 +1070,8 @@ export component AppWindow inherits Window {
     in property <[AddressRow]> swap-history;
     in property <string> swap-title;
     in property <string> swap-line;
+    // Swaps found on the chain after a restore, in one line ("" when there are none).
+    in property <string> recovery-line;
     in property <bool> swap-finished;
     in property <[StepRow]> swap-steps;
     callback swap-dismiss();
@@ -1708,6 +1710,15 @@ export component AppWindow inherits Window {
                             dismiss => { root.swap-dismiss(); }
                         }
                     }
+                    if root.page == 3 && root.recovery-line != "": Glass {
+                        height: recovery.preferred-height;
+                        recovery := VerticalLayout {
+                            padding: Sp.l;
+                            spacing: Sp.xs;
+                            Text { text: "Swaps found on the chain"; color: Skin.ink; font-size: Ty.body; font-weight: Ty.strong; }
+                            Text { text: root.recovery-line; color: Skin.muted; font-size: Ty.small; wrap: word-wrap; }
+                        }
+                    }
                         if root.page == 3 && root.swap-history.length > 0: Glass {
                             height: history.preferred-height;
                             history := VerticalLayout {
@@ -1717,7 +1728,7 @@ export component AppWindow inherits Window {
                                 for row in root.swap-history: AddressItem { entry: row; link: false; }
                             }
                         }
-                        if root.page == 3 && !root.swap-on && root.swap-history.length == 0: Glass {
+                        if root.page == 3 && !root.swap-on && root.swap-history.length == 0 && root.recovery-line == "": Glass {
                             height: empty.preferred-height;
                             empty := VerticalLayout {
                                 padding: Sp.xl;

@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::evm_leg::{self, Account};
+use crate::recover::{self, Recovered};
 use crate::swap::{Expired, Step, Swap};
 use crate::{intent, offers_ui, runtime, wallet_ui, AddressRow, AppWindow, StepRow};
 
@@ -43,12 +44,15 @@ struct Ctx {
     /// The network whose journal this page has read: until then no new swap is sent, since
     /// an open swap of an earlier page may wait in it.
     resumed: Option<String>,
+    /// Swaps known only from the chain (after a restore), and whether their loop runs.
+    recovered: Vec<Recovered>,
+    recovering: bool,
 }
 
 type Shared = Rc<RefCell<Ctx>>;
 
 pub fn wire(app: &AppWindow, token: Option<String>, account: Rc<RefCell<Option<Account>>>) {
-    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![], resumed: None }));
+    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![], resumed: None, recovered: vec![], recovering: false }));
     {
         let (weak, state) = (app.as_weak(), state.clone());
         app.on_send_swap(move || crate::spawn(send(weak.clone(), state.clone())));
@@ -171,7 +175,20 @@ async fn resume(weak: Weak<AppWindow>, state: Shared) {
     let Some(app) = weak.upgrade() else { return };
     let (Some(network), Some(token)) = (wallet_ui::network(&app), state.borrow().token.clone()) else { return };
     drop(app);
+    // No swap file (a seed imported anew, or a lost file): this wallet's swaps are found on
+    // the chain first, then finished.
+    restore_if_needed(&weak, &state, &network, &token).await;
     let Some(open) = read_journal(&weak, &state, &network, &token).await else { return };
+    // A lock that an open swap of the journal already drives is left to it.
+    for r in state.borrow_mut().recovered.iter_mut().filter(|r| !r.done) {
+        if open.iter().any(|w| r.is_for(w.swap_id(), w.hash_lock().map(|h| evm_htlc::hex(&h)))) {
+            r.done = true;
+            r.line = "Followed by its own swap record.".into();
+        }
+    }
+    if state.borrow().recovered.iter().any(|r| !r.done) {
+        crate::spawn(finish_recovered(weak.clone(), state.clone(), network.clone(), token.clone()));
+    }
     if open.is_empty() || state.borrow().running {
         // A loop already runs: it picks up what the journal holds on its next pass.
         return;
@@ -197,7 +214,15 @@ async fn read_journal(weak: &Weak<AppWindow>, state: &Shared, network: &str, tok
     let mut unreadable = 0;
     let mut open: Vec<Swap> = vec![];
     let mut finished: Vec<Swap> = vec![];
+    let mut recovered = vec![];
     for (_, record) in records {
+        if let Some(r) = record.get("recovered") {
+            match serde_json::from_value::<Recovered>(r.clone()) {
+                Ok(r) => recovered.push(r),
+                Err(_) => unreadable += 1,
+            }
+            continue;
+        }
         match serde_json::from_value::<Swap>(record) {
             Ok(swap) if swap.open_ended() => open.push(swap),
             Ok(swap) => {
@@ -216,12 +241,97 @@ async fn read_journal(weak: &Weak<AppWindow>, state: &Shared, network: &str, tok
         let mut s = state.borrow_mut();
         s.history = finished;
         s.resumed = Some(network.to_string());
+        for r in recovered {
+            if !s.recovered.iter().any(|k| k.id == r.id) {
+                s.recovered.push(r);
+            }
+        }
     }
     if let Some(app) = weak.upgrade() {
         render(&app, state);
     }
     open.sort_by_key(|s| s.intent().expires_at);
     Some(open)
+}
+
+/// Runs the provider's restore when the wallet has no swap file, until it reaches the tip,
+/// and keeps each swap it found in the journal.
+async fn restore_if_needed(weak: &Weak<AppWindow>, state: &Shared, network: &str, token: &str) {
+    let status = runtime::provider("wallet_status", &json!({ "network": network }), token).await;
+    if !status.is_ok_and(|s| s["wallet"] == true && s["swap_file"] == false) {
+        return;
+    }
+    let show = |line: String| {
+        if let Some(app) = weak.upgrade() {
+            app.set_recovery_line(line.into());
+        }
+    };
+    show("Looking for swaps of this wallet on the chain…".into());
+    let reply = loop {
+        match runtime::provider("htlc_restore", &json!({ "network": network }), token).await {
+            Ok(reply) if reply["done"] == true => break reply,
+            Ok(reply) => show(format!("Looking for swaps of this wallet on the chain… block {} of {}.", reply["at"], reply["tip"])),
+            Err(e) => {
+                show(format!("Could not look for this wallet's swaps ({}); trying again.", e.message));
+                runtime::sleep_ms(RETRY_MS).await;
+            }
+        }
+    };
+    let found = recover::from_restore(&reply);
+    for r in &found {
+        let _ = runtime::provider("swap_save", &json!({ "network": network, "id": r.id, "record": { "recovered": r } }), token).await;
+    }
+    show(if found.is_empty() { String::new() } else { format!("{} swap(s) of this wallet found on the chain; finishing them.", found.len()) });
+    let mut s = state.borrow_mut();
+    for r in found {
+        if !s.recovered.iter().any(|k| k.id == r.id) {
+            s.recovered.push(r);
+        }
+    }
+}
+
+/// Drives the swaps known only from the chain until each is settled.
+async fn finish_recovered(weak: Weak<AppWindow>, state: Shared, network: String, token: String) {
+    if std::mem::replace(&mut state.borrow_mut().recovering, true) {
+        return;
+    }
+    let waiting = |line: String| {
+        if let Some(app) = weak.upgrade() {
+            app.set_recovery_line(line.into());
+        }
+    };
+    loop {
+        let all = state.borrow().recovered.clone();
+        let open: Vec<_> = all.into_iter().filter(|r| !r.done).collect();
+        if open.is_empty() {
+            break;
+        }
+        let account = state.borrow().account.borrow().clone();
+        let chain_now = evm_leg::chain_time(evm_leg::BASE, &token).await.ok();
+        let mut lines = vec![];
+        for mut r in open {
+            let before = r.clone();
+            if let Err(e) = recover::step(&mut r, &network, &token, account.as_ref(), chain_now, &waiting).await {
+                r.line = e;
+            }
+            if r != before {
+                let _ = runtime::provider("swap_save", &json!({ "network": network, "id": r.id, "record": { "recovered": r } }), &token).await;
+            }
+            lines.push(r.line.clone());
+            let mut s = state.borrow_mut();
+            if let Some(kept) = s.recovered.iter_mut().find(|k| k.id == r.id) {
+                *kept = r;
+            }
+        }
+        let left = state.borrow().recovered.iter().filter(|r| !r.done).count();
+        waiting(match left {
+            0 => String::new(),
+            1 => lines.last().cloned().unwrap_or_default(),
+            n => format!("{n} swaps from before are being finished. {}", lines.last().cloned().unwrap_or_default()),
+        });
+        runtime::sleep_ms(POLL_MS * 3).await;
+    }
+    state.borrow_mut().recovering = false;
 }
 
 async fn deliver(token: &str, main_net: bool, sealed: &[u8]) -> Result<(), String> {

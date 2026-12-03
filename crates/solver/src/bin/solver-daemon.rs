@@ -139,6 +139,21 @@ fn main() -> Result<()> {
             deals.insert(deal.intent_digest().to_string(), deal);
         }
     }
+    // No swap file (a lost data folder, a seed set up again): this wallet's locks are found
+    // on the chain and finished beside the deals.
+    let mut recovered = solver::recovered::load(&neptune);
+    match solver::recovered::restore_if_needed(&neptune) {
+        Ok(found) => {
+            for r in found {
+                if !recovered.iter().any(|k| k.id == r.id) {
+                    r.save(&chains).unwrap_or_else(|e| eprintln!("keeping a found lock: {e:#}"));
+                    recovered.push(r);
+                }
+            }
+        }
+        Err(e) => eprintln!("restoring this wallet's swap locks: {e:#}"),
+    }
+    recovered.retain(|r| !r.done);
     // Informative only, and after the open deals are loaded: a wallet that
     // cannot sync must not keep the deals from being driven.
     match neptune.balance() {
@@ -213,6 +228,19 @@ fn main() -> Result<()> {
                 Err(e) => deal.line = format!("{e:#}"),
             }
         }
+        for r in recovered.iter_mut() {
+            let before = r.clone();
+            if let Err(e) = r.poll(&chains) {
+                r.line = format!("{e:#}");
+            }
+            if *r != before {
+                r.save(&chains).unwrap_or_else(|e| eprintln!("keeping a found lock: {e:#}"));
+                if r.done {
+                    println!("found lock {}: {}", r.id, r.line);
+                }
+            }
+        }
+        recovered.retain(|r| !r.done);
         for (digest, deal) in &deals {
             let record = serde_json::to_value(deal)?;
             if saved.get(digest) != Some(&record) {

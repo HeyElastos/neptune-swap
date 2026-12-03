@@ -9,3 +9,4 @@
 pub mod carrier;
 pub mod deal;
 pub mod neptune;
+pub mod recovered;
