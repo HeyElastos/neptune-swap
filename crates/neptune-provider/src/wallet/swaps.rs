@@ -358,7 +358,11 @@ impl Wallets {
             return Ok(json!({ "found": false, "spent": false, "tip": tip, "tip_at_ms": tip_at_ms }));
         };
         let mut start = at.height;
+        let deadline = std::time::Instant::now() + SEARCH_LIMIT;
         while start <= tip {
+            if std::time::Instant::now() >= deadline {
+                bail!("the search for the lock's spend reached block {start} of {tip} in time; ask again");
+            }
             let end = tip.min(start + BATCH - 1);
             if let Some((height, ours)) = spent_in(&note, at, &blocks(node, start, end)?, &book.spends) {
                 // Only the receiver claims and only the giver refunds: a spend of ours is the
@@ -407,11 +411,19 @@ impl Wallets {
     }
 }
 
+/// How long one search of the chain may run: a slow or far-behind node must never hold a
+/// caller (the solver drives other deals' claims) for longer.
+const SEARCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Searches blocks `from..=tip` for the note's coin (never block 0: genesis
 /// holds no lock, and nodes serve no range that starts there).
 fn find(note: &HtlcNote, from: u64, tip: u64, node: &dyn Node) -> Result<Option<Located>> {
     let mut start = from.max(1);
+    let deadline = std::time::Instant::now() + SEARCH_LIMIT;
     while start <= tip {
+        if std::time::Instant::now() >= deadline {
+            bail!("the search for the lock reached block {start} of {tip} in time; ask again");
+        }
         let end = tip.min(start + BATCH - 1);
         if let Some(at) = locate(note, &blocks(node, start, end)?) {
             return Ok(Some(at));

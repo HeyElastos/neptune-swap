@@ -18,6 +18,13 @@ pub struct Provider {
     pub config: String,
 }
 
+/// How long one provider call may take: above the slowest proof (a lock, a claim, a refund)
+/// on this machine, and well below the claim margin (`SOLVER_PROVIDER_CALL_SECS`, default 600).
+fn call_limit() -> std::time::Duration {
+    let secs = std::env::var("SOLVER_PROVIDER_CALL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+    std::time::Duration::from_secs(secs)
+}
+
 impl Provider {
     /// `op` with `body`'s fields, on this party's network. Returns `data`.
     pub fn call(&self, op: &str, mut body: Value) -> Result<Value> {
@@ -32,6 +39,17 @@ impl Provider {
             .spawn()
             .with_context(|| format!("starting {}", self.binary.display()))?;
         child.stdin.take().context("stdin")?.write_all(format!("{body}\n").as_bytes())?;
+        // A call that does not return in time is ended, so one slow node never stops the
+        // other deals (their claims may be due); the pass tries it again later.
+        let deadline = std::time::Instant::now() + call_limit();
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{op}: no answer within {} s; trying again on a later pass", call_limit().as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let out = child.wait_with_output()?;
         let line = String::from_utf8(out.stdout)?;
         let reply: Value = serde_json::from_str(line.lines().next().context("no reply")?)?;
@@ -80,4 +98,26 @@ impl Provider {
 pub fn npt_text(units: u128) -> String {
     use light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
     light_core::npt(NativeCurrencyAmount::from_nau(units as i128))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_hangs_is_ended_in_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("solver-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("provider");
+        std::fs::write(&script, "#!/bin/sh\nread l\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("SOLVER_PROVIDER_CALL_SECS", "1");
+        let provider = Provider { binary: script, data: dir.clone(), network: "neptune-regtest".into(), config: String::new() };
+        let started = std::time::Instant::now();
+        let err = provider.call("htlc_spent", json!({})).unwrap_err().to_string();
+        assert!(err.contains("no answer within"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "ended, not waited for");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

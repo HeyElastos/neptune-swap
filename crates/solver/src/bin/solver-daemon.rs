@@ -79,6 +79,8 @@ const OFFER_SECS: u64 = 20 * 60;
 /// away ties up the solver's NPT until the timeout; this caps what that can cost).
 const QUOTES_PER_MINUTE: usize = 20;
 const OPEN_DEALS_MAX: usize = 20;
+/// How often to try the carrier again while it is down.
+const CARRIER_RETRY_SECS: u64 = 30;
 /// How often to join the configured peers again.
 const PEERS_SECS: u64 = 45;
 const NPT_EXPOSURE_MAX: u128 = 50 * 4 * 10u128.pow(30);
@@ -109,9 +111,19 @@ fn main() -> Result<()> {
     ensure!(height < 1_000_000 && matches!(chain_id, 8453 | 31337), "test networks only: chain {chain_id} at height {height} looks public");
     let chains = Chains { neptune: &neptune, evm: &evm, wallet: &wallet };
 
-    let carrier = Carrier::connect(&config.coords, "neptune-swap", &format!("solver-{}", &me[me.len() - 8..]), "Neptune Swap solver (test networks)", Duration::from_secs(280))?;
-    carrier.join(offers_topic)?;
-    carrier.join(deals_topic)?;
+    // The carrier is reached inside the loop, after the open deals load: a carrier that is
+    // down must not keep their claims and refunds from being driven.
+    let sender = format!("solver-{}", &me[me.len() - 8..]);
+    let connect = |wait: Duration| -> anyhow::Result<Carrier> {
+        let carrier = Carrier::connect(&config.coords, "neptune-swap", &sender, "Neptune Swap solver (test networks)", wait)?;
+        carrier.join(offers_topic)?;
+        carrier.join(deals_topic)?;
+        Ok(carrier)
+    };
+    let mut carrier: Option<Carrier> = None;
+    let mut tried: Option<Instant> = None;
+    // Messages made while the carrier was down: sent once it is back.
+    let mut outbox: Vec<(String, Vec<u8>)> = vec![];
 
     let ids: Vec<String> = config.offers.iter().map(|_| hex16()).collect();
     let mut published = Instant::now() - Duration::from_secs(OFFER_SECS);
@@ -136,8 +148,26 @@ fn main() -> Result<()> {
     // What the journal holds for each deal: a deal that changed is kept again.
     let mut saved: HashMap<String, serde_json::Value> = HashMap::new();
     loop {
+        if carrier.is_none() && tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(CARRIER_RETRY_SECS)) {
+            // The first try waits for the user's approval in Home; later ones only briefly.
+            let wait = if tried.is_none() { Duration::from_secs(280) } else { Duration::from_secs(5) };
+            tried = Some(Instant::now());
+            match connect(wait) {
+                Ok(c) => {
+                    carrier = Some(c);
+                    met = Instant::now() - Duration::from_secs(PEERS_SECS);
+                    published = Instant::now() - Duration::from_secs(OFFER_SECS);
+                }
+                Err(e) => eprintln!("the carrier is not reachable ({e:#}); driving the open deals without it"),
+            }
+        }
+        if let Some(carrier) = &carrier {
+            for (user, bytes) in outbox.drain(..) {
+                send_to(carrier, deals_topic, &user, &bytes);
+            }
+        }
         // A peer that joins a topic after us never hears our first join: ask again, often.
-        if !config.peers.is_empty() && met.elapsed() >= Duration::from_secs(PEERS_SECS) {
+        if let Some(carrier) = carrier.as_ref().filter(|_| !config.peers.is_empty() && met.elapsed() >= Duration::from_secs(PEERS_SECS)) {
             for topic in [offers_topic, deals_topic] {
                 if let Err(e) = carrier.join_with(topic, &config.peers) {
                     eprintln!("joining the peers on {topic}: {e:#}");
@@ -145,7 +175,7 @@ fn main() -> Result<()> {
             }
             met = Instant::now();
         }
-        if published.elapsed() >= Duration::from_secs(OFFER_SECS / 2) {
+        if let Some(carrier) = carrier.as_ref().filter(|_| published.elapsed() >= Duration::from_secs(OFFER_SECS / 2)) {
             for (terms, id) in config.offers.iter().zip(&ids) {
                 let offer = offer_of(terms, id);
                 match Signed::sign(&offer, &key, net).and_then(|s| s.encode()) {
@@ -162,15 +192,23 @@ fn main() -> Result<()> {
             println!("offers published ({})", config.offers.len());
         }
 
-        for sealed in carrier.recv(deals_topic).unwrap_or_default() {
-            let Ok(plain) = open(&key, &sealed) else { continue };
-            if let Err(e) = handle(&plain, &key, net, &chains, &config.offers, &ids, &mut deals, &finished, &carrier, deals_topic) {
-                eprintln!("a message: {e:#}");
+        if let Some(carrier) = &carrier {
+            for sealed in carrier.recv(deals_topic).unwrap_or_default() {
+                let Ok(plain) = open(&key, &sealed) else { continue };
+                if let Err(e) = handle(&plain, &key, net, &chains, &config.offers, &ids, &mut deals, &finished, carrier, deals_topic) {
+                    eprintln!("a message: {e:#}");
+                }
             }
         }
-        for deal in deals.values_mut() {
+        // Claims and refunds first: their deadlines are the ones that cost money.
+        let mut order: Vec<&mut Deal> = deals.values_mut().collect();
+        order.sort_by_key(|d| !d.settles_funds());
+        for deal in order {
             match deal.poll(&key, net, &chains) {
-                Ok(Some(bytes)) => send_to(&carrier, deals_topic, &deal.user, &bytes),
+                Ok(Some(bytes)) => match &carrier {
+                    Some(carrier) => send_to(carrier, deals_topic, &deal.user, &bytes),
+                    None => outbox.push((deal.user.clone(), bytes)),
+                },
                 Ok(None) => {}
                 Err(e) => deal.line = format!("{e:#}"),
             }

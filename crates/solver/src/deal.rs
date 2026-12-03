@@ -191,6 +191,21 @@ impl Deal {
         if open && self.solver_gives_npt() { self.quote.body.want_amount.units() } else { 0 }
     }
 
+    /// Whether this deal's next step claims or refunds (served first in each pass).
+    pub fn settles_funds(&self) -> bool {
+        match self.stage {
+            Stage::AwaitClaim | Stage::ClaimEvm | Stage::Settling => true,
+            Stage::AwaitEvm => now_secs() * 1000 >= self.neptune_refund_ms && !self.claim_sent,
+            _ => false,
+        }
+    }
+
+    /// Until when a lock of the user's NPT is taken: counted from the quote, whatever a lock
+    /// notice says, so a notice can never stretch the price the solver quoted.
+    fn npt_lock_deadline(&self) -> u64 {
+        self.quote.body.expires_at.saturating_sub(QUOTE_SECS) + NEPTUNE_SETTLE_SECS
+    }
+
     pub fn intent_digest(&self) -> &str {
         &self.intent.digest
     }
@@ -291,6 +306,11 @@ impl Deal {
 
     /// Checks the user's NPT lock again (until it is deep enough), then locks on the EVM chain.
     pub fn check_npt_and_lock(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
+        if now_secs() > self.npt_lock_deadline() {
+            self.stage = Stage::Failed;
+            self.line = "the user's NPT lock came too late for the quoted price".into();
+            return Ok(None);
+        }
         let accept = self.accept()?.clone();
         let least = (self.quote.body.expires_at.saturating_sub(QUOTE_SECS) + self.quote.body.neptune_lock_secs) * 1000 - 600_000;
         let check = c.neptune.call(
@@ -399,7 +419,7 @@ impl Deal {
             }
             // A time limit whatever a notice said: a lock note for a lock that never comes
             // holds the deal's place no longer than this.
-            Stage::AwaitNpt if now > self.quote.body.expires_at + 3 * 3600 => {
+            Stage::AwaitNpt if now > self.npt_lock_deadline() => {
                 self.stage = Stage::Failed;
                 self.line = "the user never locked".into();
             }

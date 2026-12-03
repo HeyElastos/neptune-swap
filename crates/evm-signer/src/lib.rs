@@ -87,6 +87,7 @@ impl Node {
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let text = ureq::post(&self.url)
+            .timeout(std::time::Duration::from_secs(30))
             .set("content-type", "application/json")
             .send_string(&body.to_string())
             .with_context(|| format!("{method}: the EVM node did not answer"))?
