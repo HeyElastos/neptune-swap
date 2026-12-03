@@ -36,6 +36,8 @@ const APPROVAL_SLACK_SECS: u64 = 30 * 60;
 const NEPTUNE_SPARE_SECS: u64 = 3600;
 /// How long our EVM claim is given to land before it is sent again.
 const CLAIM_RESEND_SECS: u64 = 10 * 60;
+/// Seconds before the solver's EVM lock that has not landed is sent again.
+const LOCK_RESEND_SECS: u64 = 10 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +104,13 @@ pub struct Deal {
     /// That claim as signed: its hash and when it was sent. Kept before it is sent.
     #[serde(default)]
     claim_tx: Option<(String, u64)>,
+    /// That claim's nonce and gas price: a claim sent again replaces it.
+    #[serde(default)]
+    claim_nonce: Option<(u64, u128)>,
+    /// The solver gives EVM: when its EVM lock was last sent, with its nonce and gas price
+    /// (the native coin's lock; a token's goes out after its approval).
+    #[serde(default)]
+    lock_sent: Option<(u64, Option<(u64, u128)>)>,
     /// The solver gives EVM: when its EVM refund was last sent, and the first block at which
     /// its EVM lock read as absent past the refund time.
     #[serde(default)]
@@ -208,6 +217,8 @@ impl Deal {
             watch_only: false,
             claim_sent: false,
             claim_tx: None,
+            claim_nonce: None,
+            lock_sent: None,
             evm_refund_sent: None,
             absent_since: None,
             last_sent: None,
@@ -272,7 +283,7 @@ impl Deal {
             .map(|mut deal| {
                 // A record of an earlier daemon that fixed its EVM refund time may have its lock
                 // out: it is watched by id, never sent from.
-                if deal.stage == Stage::AwaitNpt && deal.evm_refund_after != 0 {
+                if deal.stage == Stage::AwaitNpt && deal.evm_refund_after != 0 && deal.evm_id.is_some() {
                     deal.stage = Stage::LockingEvm;
                     deal.watch_only = true;
                 }
@@ -426,9 +437,22 @@ impl Deal {
         let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
         let amount = self.quote.body.want_amount.units();
         let refund_after = self.evm_refund_after;
+        // Sent once, then again only after it had time to land, replacing the one before.
+        let earlier = match self.lock_sent {
+            Some((at, _)) if now_secs() < at + LOCK_RESEND_SECS => {
+                self.line = "EVM lock sent; waiting for it to land".into();
+                return Ok(None);
+            }
+            Some((_, earlier)) => earlier,
+            None => None,
+        };
         let sent = if token == [0; 20] {
-            c.evm.broadcast(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after)).map(|_| ())
+            c.evm.sign_replacing(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after), earlier).and_then(|signed| {
+                self.lock_sent = Some((now_secs(), Some((signed.nonce, signed.gas_price))));
+                c.evm.send_raw(&signed.raw).map(|_| ())
+            })
         } else {
+            self.lock_sent = Some((now_secs(), None));
             c.evm
                 .send(c.wallet, &token, 0, evm_htlc::approve(&HTLC_ADDRESS, amount))
                 .and_then(|_| c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::lock_token(&token, amount, &receiver, &hash_lock, refund_after)))
@@ -734,11 +758,14 @@ impl Deal {
     fn send_claim(&mut self, c: &Chains, id: &Word) -> Result<()> {
         let secret = c.neptune.call("htlc_secret", json!({ "swap_id": self.swap_id }))?;
         let secret = parse_word(secret["secret"].as_str().context("secret")?).context("secret")?;
-        let (raw, hash) = c.evm.sign(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(id, &secret))?;
+        // Sent again, it replaces the claim before it: one stuck at too low a price never
+        // holds it back.
+        let signed = c.evm.sign_replacing(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::claim(id, &secret), self.claim_nonce)?;
         self.claim_sent = true;
-        self.claim_tx = Some((hash, now_secs()));
+        self.claim_tx = Some((signed.hash, now_secs()));
+        self.claim_nonce = Some((signed.nonce, signed.gas_price));
         self.save(c)?;
-        c.evm.send_raw(&raw)?;
+        c.evm.send_raw(&signed.raw)?;
         Ok(())
     }
 
@@ -866,6 +893,8 @@ mod tests {
             watch_only: false,
             claim_sent: false,
             claim_tx: None,
+            claim_nonce: None,
+            lock_sent: None,
             evm_refund_sent: None,
             absent_since: None,
             last_sent: None,
@@ -1073,9 +1102,15 @@ mod tests {
             (deal.stage, deal.swap_id, deal.neptune_refund_ms, deal.evm_from_block) = (Stage::ClaimEvm, Some("aa".repeat(8)), 4_000_000_000_000, Some(1));
             deal.claim_sent = true;
             deal.claim_tx = kept.map(|at| (format!("0x{}", "cd".repeat(32)), at));
+            deal.claim_nonce = kept.map(|_| (5, 100));
             deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
             let sent = asked.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction");
             assert_eq!(sent, again, "{name}: {}", deal.line);
+            if again && kept.is_some() {
+                // Sent again: the claim before it replaced, same nonce at a higher price.
+                assert!(!asked.lock().unwrap().iter().any(|m| m == "eth_getTransactionCount"), "{name}");
+                assert_eq!(deal.claim_nonce, Some((5, 126)), "{name}");
+            }
             assert_eq!(deal.stage, Stage::ClaimEvm, "{name}: the deal keeps its claim");
             if again {
                 let (hash, at) = deal.claim_tx.clone().unwrap();

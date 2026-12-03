@@ -141,19 +141,10 @@ fn main() -> Result<()> {
     }
     // No swap file (a lost data folder, a seed set up again): this wallet's locks are found
     // on the chain and finished beside the deals.
+    // The restore runs a step a pass, beside the deals.
     let mut recovered = solver::recovered::load(&neptune);
-    match solver::recovered::restore_if_needed(&neptune) {
-        Ok(found) => {
-            for r in found {
-                if !recovered.iter().any(|k| k.id == r.id) {
-                    r.save(&chains).unwrap_or_else(|e| eprintln!("keeping a found lock: {e:#}"));
-                    recovered.push(r);
-                }
-            }
-        }
-        Err(e) => eprintln!("restoring this wallet's swap locks: {e:#}"),
-    }
     recovered.retain(|r| !r.done);
+    let mut restoring = true;
     // Informative only, and after the open deals are loaded: a wallet that
     // cannot sync must not keep the deals from being driven.
     match neptune.balance() {
@@ -229,6 +220,21 @@ fn main() -> Result<()> {
                 }
                 Ok(None) => {}
                 Err(e) => deal.line = format!("{e:#}"),
+            }
+        }
+        if restoring {
+            match solver::recovered::restore_step(&neptune) {
+                Ok(Some(found)) => {
+                    restoring = false;
+                    for r in found {
+                        if !recovered.iter().any(|k| k.id == r.id) {
+                            r.save(&chains).unwrap_or_else(|e| eprintln!("keeping a found lock: {e:#}"));
+                            recovered.push(r);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("restoring this wallet's swap locks: {e:#}"),
             }
         }
         for r in recovered.iter_mut() {

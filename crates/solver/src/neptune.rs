@@ -25,6 +25,9 @@ fn call_limit() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// The largest provider reply read (a whole journal, a restore's findings).
+const MAX_REPLY_BYTES: u64 = 64 << 20;
+
 impl Provider {
     /// `op` with `body`'s fields, on this party's network. Returns `data`.
     pub fn call(&self, op: &str, mut body: Value) -> Result<Value> {
@@ -39,6 +42,13 @@ impl Provider {
             .spawn()
             .with_context(|| format!("starting {}", self.binary.display()))?;
         child.stdin.take().context("stdin")?.write_all(format!("{body}\n").as_bytes())?;
+        // The reply is read while the call runs: a reply larger than the pipe holds would
+        // otherwise keep the provider from ever exiting.
+        let stdout = child.stdout.take().context("stdout")?;
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(stdout, MAX_REPLY_BYTES), &mut out).map(|_| out)
+        });
         // A call that does not return in time is ended, so one slow node never stops the
         // other deals (their claims may be due); the pass tries it again later.
         let deadline = std::time::Instant::now() + call_limit();
@@ -50,8 +60,8 @@ impl Provider {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let out = child.wait_with_output()?;
-        let line = String::from_utf8(out.stdout)?;
+        let out = reader.join().map_err(|_| anyhow::anyhow!("{op}: the reply reader stopped"))??;
+        let line = String::from_utf8(out)?;
         let reply: Value = serde_json::from_str(line.lines().next().context("no reply")?)?;
         if reply["status"] != "ok" {
             bail!("{op}: {}", reply["message"].as_str().unwrap_or("failed"));

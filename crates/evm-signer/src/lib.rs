@@ -141,15 +141,35 @@ impl Node {
     /// Signs a call for this node's chain: the raw transaction and its hash, known before it
     /// is sent (so a caller can keep it first).
     pub fn sign(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>) -> Result<(Vec<u8>, String)> {
+        let signed = self.sign_replacing(wallet, to, value, data, None)?;
+        Ok((signed.raw, signed.hash))
+    }
+
+    /// As [`Self::sign`]; with `earlier` (the nonce and gas price of a transaction sent before
+    /// and not mined) it replaces that one: the same nonce at a gas price a quarter higher, so
+    /// a transaction stuck at too low a price never holds this one (or any later) back.
+    pub fn sign_replacing(&self, wallet: &Wallet, to: &Address, value: u128, data: Vec<u8>, earlier: Option<(u64, u128)>) -> Result<Signed> {
         let from = hex(&wallet.address);
-        let nonce = u64::try_from(quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)?).context("a nonce out of range")?;
-        let gas_price = quantity(&self.call("eth_gasPrice", json!([]))?)?;
+        let nonce = match earlier {
+            Some((nonce, _)) => nonce,
+            None => u64::try_from(quantity(&self.call("eth_getTransactionCount", json!([from, "pending"]))?)?).context("a nonce out of range")?,
+        };
+        let asked = quantity(&self.call("eth_gasPrice", json!([]))?)?;
+        let cap = max_gas_price();
+        let gas_price = match earlier {
+            Some((_, before)) => asked.max(before + before / 4 + 1).min(cap),
+            None => asked,
+        };
+        ensure!(gas_price <= cap, "the endpoint asks {gas_price} wei of gas price, above this signer's cap of {cap}");
+        if let Some((_, before)) = earlier {
+            ensure!(gas_price > before, "the replacement would pay no more than the cap of {cap} wei");
+        }
         let estimate = json!([{ "from": from, "to": hex(to), "value": format!("0x{value:x}"), "data": hex(&data) }]);
         let gas = u64::try_from(quantity(&self.call("eth_estimateGas", estimate)?)?).context("a gas estimate out of range")?;
         anyhow::ensure!(gas <= 30_000_000, "the endpoint gave an implausible gas estimate");
         let raw = wallet.sign_legacy(&Legacy { nonce, gas_price, gas: gas + gas / 5, to: *to, value, data, chain_id: self.chain_id()? })?;
         let hash = hex(&evm_htlc::keccak(&raw));
-        Ok((raw, hash))
+        Ok(Signed { raw, hash, nonce, gas_price })
     }
 
     /// Hands a signed transaction to the node; returns the hash the node gives.
@@ -278,6 +298,20 @@ fn rlp_length(len: usize, offset: u8) -> Vec<u8> {
         let bytes = trim(&(len as u64).to_be_bytes()).to_vec();
         [vec![offset + 55 + bytes.len() as u8], bytes].concat()
     }
+}
+
+/// A signed transaction, with what a replacement of it needs.
+pub struct Signed {
+    pub raw: Vec<u8>,
+    pub hash: String,
+    pub nonce: u64,
+    pub gas_price: u128,
+}
+
+/// The highest gas price this signer pays (wei; `EVM_MAX_GAS_PRICE_WEI`, default 100 gwei):
+/// an endpoint asking more is refused, never paid.
+fn max_gas_price() -> u128 {
+    std::env::var("EVM_MAX_GAS_PRICE_WEI").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000_000_000)
 }
 
 #[cfg(test)]

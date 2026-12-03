@@ -41,23 +41,22 @@ pub enum Lock {
     Received { note: Value, claim_index: u64, from_height: u64 },
 }
 
-/// Runs the provider's restore when the wallet has no swap file, until it reaches the tip.
-pub fn restore_if_needed(neptune: &Provider) -> Result<Vec<Recovered>> {
+/// One step of the provider's restore when the wallet has no swap file: `None` while it has
+/// not reached the tip (asked again on the next pass, so open deals are driven meanwhile),
+/// else the locks it found (none when there was nothing to restore).
+pub fn restore_step(neptune: &Provider) -> Result<Option<Vec<Recovered>>> {
     let status = neptune.call("wallet_status", json!({}))?;
     if status["wallet"] != true || status["swap_file"] != false {
-        return Ok(vec![]);
+        return Ok(Some(vec![]));
     }
-    println!("no swap file: looking for this wallet's swap locks on the chain");
-    let reply = loop {
-        let reply = neptune.call("htlc_restore", json!({}))?;
-        if reply["done"] == true {
-            break reply;
-        }
-        println!("  restore at block {} of {}", reply["at"], reply["tip"]);
-    };
+    let reply = neptune.call("htlc_restore", json!({}))?;
+    if reply["done"] != true {
+        println!("no swap file: restoring this wallet's swap locks, block {} of {}", reply["at"], reply["tip"]);
+        return Ok(None);
+    }
     let found = from_restore(&reply);
     println!("  {} swap lock(s) found", found.len());
-    Ok(found)
+    Ok(Some(found))
 }
 
 /// The swaps a finished `htlc_restore` reply names.
