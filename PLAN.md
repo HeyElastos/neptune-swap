@@ -106,6 +106,14 @@ carrier reads that skipped messages cannot shorten; a sender id per swap; `htlc_
 Next: a live swap in the dev Home in both directions, an independent review of all of it,
 then publishing.
 
+Swap premiums (2026-12-03, docs/premium.md): the NPT giver posts an ETH premium on Base for the
+lock it will claim; the contract pays it back with the claim, to the lock's sender with the
+refund. Protocol v4 (the Base lock refunds at the Neptune refund less the gap, fixed in
+advance). Reviewed once (six findings, fixed in 3ec5fe5); both directions pass end to end on
+the local chains. Contract at its new address `0x60ed…2edb` (redeploy with
+`scripts/deploy-htlc-local.sh`). Next: the live test in the dev Home (solver offers carry
+`premium` in its config), a second solver live, a second review of the premium fixes.
+
 ## Resume here (2026-11-19)
 
 Done: the first full swap in the real app in the dev Home (1 NPT → 0.01 ETH, regtest + a local
