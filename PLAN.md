@@ -81,21 +81,24 @@ all of them.
 
 ## Resume here (2026-12-03): security review fixes
 
-The review of commit `a908f00` (62 findings, NS-a908f0-NN) is being fixed in its own order.
-Done: 01 (app, solver and host halves), 02, 03, 04, 05, 07, 09 (interim), 10, 12, 13, 15,
-18 (Wallet passkey approval for NPT payments, locks and the secret), 20, 23 (page part), 24,
-26, 33, 34, 35, 43, 44, 45, 47, 52, 53, 54, 59, 62, 06's Neptune part (every swap read
-rests on one tip, walked whole; a remote node starts no swap), and 08 (each lock carries its
-records sealed on chain; `htlc_restore`; the app and the solver finish what a restore finds).
+The review of commit `a908f00` (62 findings, NS-a908f0-NN) is fixed in the code, except
+where a fix needs something outside this repository:
+- 25: a party that composes a Neptune block can freeze a lock; only a detector is in place
+  (htlc_check needs a verifying membership proof). A real fix needs a change in Neptune.
+- 09: a user who receives NPT must have the app open in the claim window; the structural fix
+  is a Home-side watcher that reads Base, a new component.
+- 16: the lockfile's RustSec advisories need a dependency update (downloads).
+- The signed claim is not yet sent through the second Base source as well (host work).
 
-Host side (our runtime patch): a transaction may name its gas limit, and the chain provider
-then makes no estimate, so a claim's secret reaches no endpoint before it is approved. The
-dev Home needs the fork's chain provider for that: build `capsules/chain-provider` in the
-fork and pass it as `CHAIN_PROVIDER=` to `scripts/install-dev-home.sh` (the release one
-refuses the new field).
+Host side (our runtime patch): a transaction may name its gas limit (the chain provider then
+makes no estimate); a second Base source (`BASE_SECOND_RPC_URL`) that app reads can name;
+carrier reads that skipped messages cannot shorten; a sender id per swap; `htlc_restore` and
+`htlc_cancel` in the gateway list. The dev Home needs the fork's chain provider: build
+`capsules/chain-provider` in the fork and pass it as `CHAIN_PROVIDER=` to
+`scripts/install-dev-home.sh`.
 
-Next: 06's EVM part (a second source per chain, from the host), 32, 51, then the remaining Highs, Mediums and Lows, the documents' promises
-the review found too broad, a review of all of it, then publishing.
+Next: a live swap in the dev Home in both directions, an independent review of all of it,
+then publishing.
 
 ## Resume here (2026-11-19)
 
