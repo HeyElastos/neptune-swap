@@ -132,7 +132,7 @@
         },
         {
           "id": "prices.view",
-          "description": "Show USD reference prices; the Runtime asks the user first (the sources see this computer's address)",
+          "description": "Show USD reference prices, only once the user turns them on in the app (the price sources see this computer's address)",
           "risk": "read",
           "approval": "user",
           "audit": "summary",

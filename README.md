@@ -27,8 +27,9 @@ through identities, not domains. Neptune Swap leans on that at every step:
   native provider (`elastos://neptune/*`) that answers a short list of typed operations. The
   capsule asks "pay X to Y"; it never sees a seed.
 - **The user approves, in Home.** Anything with consequences goes through a capability
-  approval in Home or a passkey prompt in Wallet: showing USD prices, sharing an account,
-  every payment. A page cannot approve a payment, a swap lock, the swap secret or a new seed
+  approval in Home or a passkey prompt in Wallet: sharing an account, every payment. (USD
+  prices are fetched only after the user turns them on in the app; Home itself shows no
+  prompt for them yet.) A page cannot approve a payment, a swap lock, the swap secret or a new seed
   for itself: each goes to Wallet for a passkey approval.
 - **Identities instead of domains.** Parties are `did:key` identities. Messages travel over the
   elastOS carrier, peer to peer, signed and sealed to their recipient. No server in the middle

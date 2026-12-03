@@ -171,7 +171,7 @@ async fn send(weak: Weak<AppWindow>, state: Shared) {
         }
         return;
     }
-    if let Err(e) = deliver(&token, main_net, &sealed).await {
+    if let Err(e) = deliver(&token, main_net, &swap.id, &sealed).await {
         swap.line = format!("Could not reach the carrier ({e}); trying again.");
     }
     swap.sent(&sealed, now);
@@ -347,18 +347,20 @@ async fn finish_recovered(weak: Weak<AppWindow>, state: Shared, network: String,
     state.borrow_mut().recovering = false;
 }
 
-async fn deliver(token: &str, main_net: bool, sealed: &[u8]) -> Result<(), String> {
+/// Sends `sealed` on the deals topic under swap `tag`'s own sender id (the gateway makes it
+/// from the tag): one launch's swaps do not share a sender id there.
+async fn deliver(token: &str, main_net: bool, tag: &str, sealed: &[u8]) -> Result<(), String> {
     let topic = deals_topic(main_net);
     offers_ui::join(topic, token).await?;
     let message = URL_SAFE_NO_PAD.encode(sealed);
-    runtime::peer("gossip_send", &json!({ "topic": topic, "message": message }), token).await.map_err(|e| e.message)?;
+    runtime::peer("gossip_send", &json!({ "topic": topic, "message": message, "tag": tag }), token).await.map_err(|e| e.message)?;
     Ok(())
 }
 
 /// Sends `sealed` and keeps it to send again while there is no answer.
 async fn tell(token: &str, swap: &mut Swap, sealed: &[u8], now: u64) -> Result<(), String> {
     swap.sent(sealed, now);
-    deliver(token, swap.main_net, sealed).await
+    deliver(token, swap.main_net, &swap.id, sealed).await
 }
 
 /// Everything new on the deals topic (each read consumes it): shared by all open swaps.
@@ -481,7 +483,7 @@ async fn run(weak: Weak<AppWindow>, state: Shared, network: String, token: Strin
                 trouble = true;
             }
             if let Some(again) = swap.resend_due(now, RESEND_SECS) {
-                let _ = deliver(&token, swap.main_net, &again).await;
+                let _ = deliver(&token, swap.main_net, &swap.id, &again).await;
             }
             if before.open_ended() && completed(&swap) {
                 offers_ui::trust(&swap.solver);
@@ -553,7 +555,7 @@ async fn step(
             // Kept, with the message to send again, before the accept leaves: it commits.
             swap.sent(&sealed, now);
             save(token, network, swap).await?;
-            deliver(token, swap.main_net, &sealed).await?;
+            deliver(token, swap.main_net, &swap.id, &sealed).await?;
         }
         Step::Accepted => {
             if swap.quote_expired(now) {
