@@ -395,6 +395,9 @@ async fn step(
             if swap.gives_npt && prepared_ref.is_none() {
                 return Err("The provider made no swap secret.".into());
             }
+            if !swap.gives_npt {
+                swap.height_at_accept = provider("status", network, json!({}), token).await.ok().and_then(|s| s["height"].as_u64());
+            }
             let sealed = swap.accept(&claim_lock, index, prepared_ref, &account.address, now)?;
             tell(token, swap, &sealed, now).await?;
         }

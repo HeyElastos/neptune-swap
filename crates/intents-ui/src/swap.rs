@@ -114,6 +114,10 @@ pub struct Swap {
     /// Gets NPT: the Base lock went to Wallet (it may land later even if the page lost track).
     #[serde(default)]
     pub lock_broadcast: bool,
+    /// Gets NPT: this Home's node height when the accept went out. The trader's lock notice is
+    /// never searched for below it (less the depth wanted).
+    #[serde(default)]
+    pub height_at_accept: Option<u64>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -165,6 +169,7 @@ impl Swap {
             submitted_at: None,
             last_sent: None,
             lock_broadcast: false,
+            height_at_accept: None,
         };
         Ok((swap, sealed))
     }
@@ -426,7 +431,8 @@ impl Swap {
         let locked: Decoded<NptLocked> = decode(bytes, now, self.net()).map_err(|e| e.to_string())?;
         locked.body.answers(&locked.signer, &accept, &quote.signer).map_err(|e| e.to_string())?;
         self.note = Some(locked.body.note.clone());
-        self.from_height = Some(locked.body.from_height);
+        let floor = self.height_at_accept.map_or(0, |h| h.saturating_sub(NPT_MIN_DEPTH));
+        self.from_height = Some(locked.body.from_height.max(floor));
         self.step = Step::CheckNptLock;
         self.line = "The trader locked its NPT; checking it on your node.".into();
         self.npt_check_request()

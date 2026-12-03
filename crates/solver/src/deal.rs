@@ -37,6 +37,9 @@ pub enum Stage {
     Quoted,
     /// The user gives NPT: waiting for its NPT lock.
     AwaitNpt,
+    /// The user gives NPT: the solver's EVM lock is recorded (its id and refund time fixed)
+    /// and being sent; driven by what the chain shows of that one lock.
+    LockingEvm,
     /// The user gives NPT: the solver's EVM lock is out; waiting for the user's claim.
     AwaitClaim,
     /// The solver gives NPT: its NPT lock is out; waiting for the user's EVM lock.
@@ -79,6 +82,13 @@ pub struct Deal {
     evm_from_block: Option<u64>,
     /// When the Neptune claim or refund was submitted, and which (true: claim).
     submitted: Option<(u64, bool)>,
+    /// The node's height when the quote went out: a lock notice is never searched for below
+    /// it (less the depth wanted), so a notice cannot make the solver search the whole chain.
+    #[serde(default)]
+    height_at_quote: Option<u64>,
+    /// A record of an earlier daemon that may have sent its EVM lock: watched, never sent from.
+    #[serde(default)]
+    watch_only: bool,
     /// The solver gives NPT: its claim on the EVM chain went out, so the secret is public;
     /// from here it keeps claiming and never takes its NPT back.
     claim_sent: bool,
@@ -165,6 +175,8 @@ impl Deal {
             evm_refund_after: 0,
             evm_from_block: None,
             submitted: None,
+            height_at_quote: c.neptune.node_height().ok(),
+            watch_only: false,
             claim_sent: false,
             line: "quoted".into(),
         };
@@ -200,7 +212,16 @@ impl Deal {
         let records = list["swaps"].as_object().context("no journal")?;
         Ok(records
             .iter()
-            .filter_map(|(id, r)| serde_json::from_value(r.clone()).map_err(|e| eprintln!("journal record {id} is not a deal: {e}")).ok())
+            .filter_map(|(id, r)| serde_json::from_value::<Self>(r.clone()).map_err(|e| eprintln!("journal record {id} is not a deal: {e}")).ok())
+            .map(|mut deal| {
+                // A record of an earlier daemon that fixed its EVM refund time may have its lock
+                // out: it is watched by id, never sent from.
+                if deal.stage == Stage::AwaitNpt && deal.evm_refund_after != 0 {
+                    deal.stage = Stage::LockingEvm;
+                    deal.watch_only = true;
+                }
+                deal
+            })
             .collect())
     }
 
@@ -257,10 +278,14 @@ impl Deal {
     /// it is deep enough, locks on the EVM chain and returns the signed `evm_locked`.
     pub fn on_npt_locked(&mut self, locked: Decoded<NptLocked>, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
         ensure!(self.stage == Stage::AwaitNpt, "not waiting for an NPT lock");
+        // Once the EVM lock's terms are fixed, the note it answers is fixed too.
+        ensure!(self.evm_refund_after == 0, "the EVM lock is already under way");
         let accept = self.accept()?.clone();
         locked.body.answers(&locked.signer, &accept, &accept.signer)?;
         self.note = Some(locked.body.note.clone());
-        self.from_height = locked.body.from_height;
+        // Never searched for below the node's height at the quote (less the depth wanted).
+        let floor = self.height_at_quote.map_or(0, |h| h.saturating_sub(NPT_MIN_DEPTH));
+        self.from_height = locked.body.from_height.max(floor);
         self.check_npt_and_lock(key, net, c)
     }
 
@@ -298,27 +323,59 @@ impl Deal {
         let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
         let amount = self.quote.body.want_amount.units();
         let id = evm_htlc::lock_id(&c.wallet.address, &receiver, &token, amount, &hash_lock, refund_after);
-        // Kept before the lock goes out: after a restart this step finds the lock by its id.
+        // Recorded and kept before anything goes out: from here the deal is driven by what the
+        // chain shows of this one lock, and a restart resends the identical lock.
         if self.evm_from_block.is_none() {
             self.evm_from_block = Some(c.evm.block_number()?);
         }
-        self.save(c)?;
-        if lock_view(c.evm, &id)?.sender == [0; 20] {
-            if token == [0; 20] {
-                c.evm.send(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after))?;
-            } else {
-                c.evm.send(c.wallet, &token, 0, evm_htlc::approve(&HTLC_ADDRESS, amount))?;
-                c.evm.send(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::lock_token(&token, amount, &receiver, &hash_lock, refund_after))?;
-            }
-        }
-        ensure!(lock_view(c.evm, &id)?.sender == c.wallet.address, "the EVM lock is not on chain");
         self.evm_id = Some(id);
-        self.evm_refund_after = refund_after;
-        let body = EvmLocked { v: PROTOCOL_VERSION, deal: accept.digest.clone(), contract: no0x(&HTLC_ADDRESS), id: hex(&id)[2..].to_string() };
-        let (_, bytes) = sign(&body, key, net)?;
-        self.stage = Stage::AwaitClaim;
-        self.line = "EVM locked; waiting for the user's claim".into();
-        Ok(Some(bytes))
+        self.stage = Stage::LockingEvm;
+        self.save(c)?;
+        self.lock_evm(key, net, c)
+    }
+
+    /// The solver's EVM lock, recorded: seen on chain → `AwaitClaim` and the user is told;
+    /// absent before its refund time → sent (again; an error means "outcome unknown"); absent
+    /// at its refund time → the deal ends. A watched record of an earlier daemon never sends.
+    fn lock_evm(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
+        let id = self.evm_id.context("no EVM lock")?;
+        let accept = self.accept()?.clone();
+        let chain_now = c.evm.now()?;
+        if lock_view(c.evm, &id)?.sender == c.wallet.address {
+            let body = EvmLocked { v: PROTOCOL_VERSION, deal: accept.digest.clone(), contract: no0x(&HTLC_ADDRESS), id: hex(&id)[2..].to_string() };
+            let (_, bytes) = sign(&body, key, net)?;
+            self.stage = Stage::AwaitClaim;
+            self.line = "EVM locked; waiting for the user's claim".into();
+            return Ok(Some(bytes));
+        }
+        if chain_now >= self.evm_refund_after {
+            self.stage = Stage::Failed;
+            self.line = "our EVM lock never landed before its refund time; nothing is locked".into();
+            return Ok(None);
+        }
+        if self.watch_only {
+            self.line = "watching for an EVM lock an earlier run may have sent".into();
+            return Ok(None);
+        }
+        let want = &self.intent.body.want;
+        let token = token_of(want.chain, &want.symbol)?;
+        let receiver = parse_address(&accept.body.claim_key).context("the user's EVM key")?;
+        let hash_lock = parse_word(accept.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
+        let amount = self.quote.body.want_amount.units();
+        let refund_after = self.evm_refund_after;
+        let sent = if token == [0; 20] {
+            c.evm.broadcast(c.wallet, &HTLC_ADDRESS, amount, evm_htlc::lock(&receiver, &hash_lock, refund_after)).map(|_| ())
+        } else {
+            c.evm
+                .send(c.wallet, &token, 0, evm_htlc::approve(&HTLC_ADDRESS, amount))
+                .and_then(|_| c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::lock_token(&token, amount, &receiver, &hash_lock, refund_after)))
+                .map(|_| ())
+        };
+        self.line = match sent {
+            Ok(()) => "EVM lock sent; waiting for it to land".into(),
+            Err(e) => format!("EVM lock sent, outcome unknown ({e:#}); watching for it"),
+        };
+        Ok(None)
     }
 
     /// The solver gives NPT: the user's `evm_locked`. Only the swap contract counts.
@@ -340,11 +397,14 @@ impl Deal {
                 self.stage = Stage::Failed;
                 self.line = "no accept".into();
             }
-            Stage::AwaitNpt if self.note.is_some() => return self.check_npt_and_lock(key, net, c),
+            // A time limit whatever a notice said: a lock note for a lock that never comes
+            // holds the deal's place no longer than this.
             Stage::AwaitNpt if now > self.quote.body.expires_at + 3 * 3600 => {
                 self.stage = Stage::Failed;
                 self.line = "the user never locked".into();
             }
+            Stage::AwaitNpt if self.note.is_some() => return self.check_npt_and_lock(key, net, c),
+            Stage::LockingEvm => return self.lock_evm(key, net, c),
             Stage::AwaitClaim => self.await_claim(c)?,
             Stage::AwaitEvm | Stage::ClaimEvm if now * 1000 >= self.neptune_refund_ms => {
                 let swap_id = self.swap_id.clone().context("no NPT lock")?;
@@ -661,6 +721,8 @@ mod tests {
             evm_refund_after: 1_899_990_000,
             evm_from_block: None,
             submitted: Some((5, true)),
+            height_at_quote: None,
+            watch_only: false,
             claim_sent: false,
             line: "EVM locked".into(),
         }
@@ -721,6 +783,21 @@ mod tests {
         for p in [never, sent] {
             std::fs::remove_dir_all(p.data).unwrap();
         }
+    }
+
+    #[test]
+    fn a_lock_notice_holds_a_deal_no_longer_than_its_time_limit() {
+        let evm = Node::local("http://127.0.0.1:1").unwrap();
+        let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
+        let provider = fake_provider("limit", "{}", "{}");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut deal = a_deal();
+        (deal.stage, deal.note) = (Stage::AwaitNpt, Some(json!({"amount": "1"})));
+        deal.quote.body.expires_at = now_secs() - 3 * 3600 - 1;
+        deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
+        assert_eq!(deal.stage, Stage::Failed, "{}", deal.line);
+        assert!(std::fs::read_to_string(provider.data.join("ops")).is_err(), "no chain search for a lock past its time");
+        std::fs::remove_dir_all(provider.data).unwrap();
     }
 
     #[test]

@@ -65,6 +65,11 @@ impl Provider {
         Ok(self.call("wallet_balance", json!({}))?["balance"]["total"].as_str().unwrap_or("0").to_string())
     }
 
+    /// The node's height, as its status says (no wallet sync).
+    pub fn node_height(&self) -> Result<u64> {
+        self.call("status", json!({}))?["height"].as_u64().context("no node height")
+    }
+
     pub fn tip(&self) -> Result<u64> {
         self.sync()?;
         self.call("wallet_status", json!({}))?["synced_height"].as_u64().context("no synced height")

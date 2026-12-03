@@ -254,6 +254,8 @@ fn handle(
             return Ok(());
         }
         anyhow::ensure!(deals.len() < OPEN_DEALS_MAX, "too many open deals; not quoting");
+        // Matched first: an intent for none of our offers spends none of the quote budget.
+        let deliver = offers.iter().zip(ids).find_map(|(t, id)| matches(&offer_of(t, id), &intent.body)).context("the intent takes none of our offers")?;
         QUOTED.with(|q| {
             let mut q = q.borrow_mut();
             q.retain(|at| now.saturating_sub(*at) < 60);
@@ -261,7 +263,6 @@ fn handle(
             q.push(now);
             Ok(())
         })?;
-        let deliver = offers.iter().zip(ids).find_map(|(t, id)| matches(&offer_of(t, id), &intent.body)).context("the intent takes none of our offers")?;
         // Checked before quoting: a quote already takes a swap key and a secret.
         let adds = if intent.body.want.is_npt() { deliver.units() } else { 0 };
         let exposed: u128 = deals.values().map(Deal::npt_exposure).sum::<u128>() + adds;
