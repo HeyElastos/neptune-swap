@@ -81,8 +81,9 @@ all of them.
 The review of commit `a908f00` (62 findings, NS-a908f0-NN) is being fixed in its own order.
 Done: 01 (app, solver and host halves), 02, 03, 04, 05, 07, 09 (interim), 10, 12, 13, 15,
 18 (Wallet passkey approval for NPT payments, locks and the secret), 20, 23 (page part), 24,
-26, 33, 34, 35, 43, 44, 45, 47, 52, 53, 54, 59, 62, and 06's Neptune part (every swap read
-rests on one tip, walked whole; a remote node starts no swap).
+26, 33, 34, 35, 43, 44, 45, 47, 52, 53, 54, 59, 62, 06's Neptune part (every swap read
+rests on one tip, walked whole; a remote node starts no swap), and 08 (each lock carries its
+records sealed on chain; `htlc_restore`; the app and the solver finish what a restore finds).
 
 Host side (our runtime patch): a transaction may name its gas limit, and the chain provider
 then makes no estimate, so a claim's secret reaches no endpoint before it is approved. The
@@ -90,8 +91,7 @@ dev Home needs the fork's chain provider for that: build `capsules/chain-provide
 fork and pass it as `CHAIN_PROVIDER=` to `scripts/install-dev-home.sh` (the release one
 refuses the new field).
 
-Next: 06's EVM part (a second source per chain, from the host), 08 (refund and claim from a
-restored seed), 32, 51, then the remaining Highs, Mediums and Lows, the documents' promises
+Next: 06's EVM part (a second source per chain, from the host), 32, 51, then the remaining Highs, Mediums and Lows, the documents' promises
 the review found too broad, a review of all of it, then publishing.
 
 ## Resume here (2026-11-19)
