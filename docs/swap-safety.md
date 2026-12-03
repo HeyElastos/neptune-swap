@@ -157,6 +157,13 @@ keys stay in elastOS Wallet, which shows each transaction and asks the user to a
 One exception by design: the NPT giver's swap secret is handed to the app to build the Base
 claim (`htlc_secret`, declared as a `rights` method).
 
+What the app may do on its launch token alone, and what needs the user: an NPT payment, a swap
+lock, the swap secret and a new or imported seed each wait for a passkey approval in Wallet,
+bound to the operation's exact terms. Claims and refunds run without one, by design: they
+only pay this wallet back (a refund only from its time). The swap journal is written without
+one, but the provider refuses a write that would undo what a swap committed to (its terms and
+keys, a lock asked for or sent, a secret revealed, the lock it was revealed against).
+
 ## 10. ELA on the Elastos main chain
 
 The main chain has no hash lock and no refund path, so ELA swaps there use a scriptless swap

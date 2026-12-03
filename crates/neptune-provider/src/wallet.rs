@@ -1101,6 +1101,24 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_swap_moves_on_and_never_back_past_its_commitments() {
+        let root = temp_root();
+        let wallets = Wallets::new(Some(root.clone()));
+        let id = "00112233445566778899aabbccddeeff";
+        let rec = serde_json::json!({ "step": "claiming", "swap_id": "aa", "evm_id": "0x01", "claim_sent": true, "claim_hash": "0x02" });
+        wallets.swap_save("neptune-main", id, rec.clone()).unwrap();
+        let mut on = rec.clone();
+        on["step"] = "done".into();
+        wallets.swap_save("neptune-main", id, on).unwrap();
+        for (field, value) in [("swap_id", serde_json::json!("bb")), ("claim_sent", false.into()), ("claim_hash", serde_json::Value::Null), ("evm_id", "0x09".into())] {
+            let mut back = rec.clone();
+            back[field] = value;
+            assert!(wallets.swap_save("neptune-main", id, back).is_err(), "{field}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn swap_records_are_kept_bounded_and_private() {
         let root = temp_root();
         let wallets = Wallets::new(Some(root.clone()));

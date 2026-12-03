@@ -30,6 +30,9 @@ impl Wallets {
         ensure!(record.is_object(), "a swap record is an object");
         ensure!(serde_json::to_vec(&record)?.len() <= RECORD_MAX_BYTES, "the swap record is too large");
         let mut journal = self.journal(network_id)?;
+        if let Some(old) = journal.get(id) {
+            keeps_commitments(old, &record)?;
+        }
         if !journal.contains_key(id) && journal.len() >= RECORDS_MAX {
             // Room for a new swap: drop finished ones (never an open one, which may hold funds,
             // nor one that ended on a lock it could not find: its record names that lock).
@@ -49,4 +52,30 @@ impl Wallets {
     pub fn swap_list(&self, network_id: &str) -> Result<Value> {
         Ok(json!({ "swaps": self.journal(network_id)? }))
     }
+}
+
+/// A record may move on, never back past what its swap committed to: the terms and keys it was
+/// made with, a lock asked for or sent, a secret revealed. A page holding the launch token
+/// cannot make the app forget a swap that may hold funds.
+fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
+    const FIXED_ONCE_SET: [&str; 7] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index"];
+    for field in FIXED_ONCE_SET {
+        if !old[field].is_null() {
+            ensure!(new[field] == old[field], "a kept swap's {field} cannot change");
+        }
+    }
+    for flag in ["claim_sent", "lock_broadcast", "lock_absent"] {
+        ensure!(old[flag] != true || new[flag] == true, "a kept swap's {flag} cannot be undone");
+    }
+    if !old["claim_hash"].is_null() {
+        ensure!(!new["claim_hash"].is_null(), "a kept swap's claim cannot be forgotten");
+    }
+    // The lock the secret was revealed against stays the lock.
+    if old["claim_sent"] == true && !old["evm_id"].is_null() {
+        ensure!(new["evm_id"] == old["evm_id"], "a claimed swap's lock cannot change");
+    }
+    if !old["recovered"].is_null() {
+        ensure!(new["recovered"]["lock"] == old["recovered"]["lock"], "a found lock cannot change");
+    }
+    Ok(())
 }
