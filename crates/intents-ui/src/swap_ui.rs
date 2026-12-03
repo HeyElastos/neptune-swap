@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::evm_leg::{self, Account};
-use crate::swap::{Step, Swap};
+use crate::swap::{Expired, Step, Swap};
 use crate::{intent, offers_ui, runtime, wallet_ui, AddressRow, AppWindow, StepRow};
 
 /// How often swaps look for news while they wait.
@@ -430,9 +430,23 @@ async fn step(
             tell(token, swap, &sealed, now).await?;
         }
         Step::Accepted => {
+            if swap.quote_expired(now) {
+                // The provider says whether a lock went out; the clock alone never decides.
+                let status = provider("htlc_status", network, json!({ "swap_id": swap.swap_id() }), token).await.ok();
+                match swap.accepted_after_expiry(status.as_ref(), now) {
+                    Expired::Wait => return Err(swap.line.clone()),
+                    Expired::Fail | Expired::Refund => return Ok(()),
+                    Expired::GoOn => {}
+                }
+            }
             let npt = intent::ASSETS.iter().find(|a| a.symbol == "NPT").ok_or("no NPT")?;
             let text = offers_ui::to_text(swap.intent().give_amount.units(), npt);
             let request = swap.npt_lock_request(&text, now)?;
+            if !swap.quote_expired(now) {
+                // Kept before the request goes out, and not sent if it cannot be kept.
+                swap.lock_asked(&request);
+                save(token, network, swap).await?;
+            }
             // The provider answers a repeated request for this swap with the same lock.
             let reply = provider("htlc_lock", network, request, token).await?;
             swap.npt_lock_started(&reply)?;

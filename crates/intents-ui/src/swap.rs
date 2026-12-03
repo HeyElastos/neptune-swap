@@ -114,10 +114,23 @@ pub struct Swap {
     /// Gets NPT: the Base lock went to Wallet (it may land later even if the page lost track).
     #[serde(default)]
     pub lock_broadcast: bool,
+    /// Gives NPT: the latest refund time of the lock requests sent before the quote expired,
+    /// kept before each is sent: past it, a lock the provider reports is refunded by its id.
+    #[serde(default)]
+    pub asked_refund_ms: Option<u64>,
     /// Gets NPT: this Home's node height when the accept went out. The trader's lock notice is
     /// never searched for below it (less the depth wanted).
     #[serde(default)]
     pub height_at_accept: Option<u64>,
+}
+
+/// What to do with an accepted swap whose quote expired before its NPT lock was confirmed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Expired {
+    Wait,
+    Fail,
+    GoOn,
+    Refund,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -169,6 +182,7 @@ impl Swap {
             submitted_at: None,
             last_sent: None,
             lock_broadcast: false,
+            asked_refund_ms: None,
             height_at_accept: None,
         };
         Ok((swap, sealed))
@@ -309,6 +323,42 @@ impl Swap {
             "swap_id": self.swap_id,
             "background": true,
         }))
+    }
+
+    /// Whether the quote has expired (no lock request goes out unasked after it).
+    pub fn quote_expired(&self, now: u64) -> bool {
+        self.quote().is_ok_and(|q| now > q.body.expires_at)
+    }
+
+    /// A lock request about to go out before the quote's expiry: its refund time is kept.
+    pub fn lock_asked(&mut self, request: &Value) {
+        if let Some(ms) = request["refund_after_ms"].as_u64() {
+            self.asked_refund_ms = Some(self.asked_refund_ms.map_or(ms, |m| m.max(ms)));
+        }
+    }
+
+    /// After the quote expired, what the provider's `htlc_status` for this swap says to do:
+    /// no answer → wait; exactly `locked: false` → nothing was locked, the swap fails; a lock
+    /// reported → ask for it again (the provider returns the same one), or, past the kept
+    /// refund time with its note never back, refund it by its id.
+    pub fn accepted_after_expiry(&mut self, status: Option<&Value>, now: u64) -> Expired {
+        let Some(status) = status else {
+            self.line = "Asking your Neptune wallet whether your NPT was locked…".into();
+            return Expired::Wait;
+        };
+        if status["locked"] == false {
+            self.fail("The quote expired before your NPT was locked. Nothing was locked.");
+            return Expired::Fail;
+        }
+        match self.asked_refund_ms {
+            Some(ms) if now * 1000 >= ms => {
+                self.neptune_refund_ms.get_or_insert(ms);
+                self.step = Step::RefundingNpt;
+                self.line = "Your NPT lock went out after all; taking it back.".into();
+                Expired::Refund
+            }
+            _ => Expired::GoOn,
+        }
     }
 
     /// The provider's answer to the lock: keeps the note and returns the sealed `npt_locked`
@@ -632,7 +682,8 @@ impl Swap {
         match self.step {
             Step::Asked if now > self.intent.body.expires_at => self.fail("No quote came before the request expired. Nothing was locked."),
             Step::Quoted if quote_expiry.is_some_and(|at| now > at) => self.fail("The quote expired before it was accepted. Nothing was locked."),
-            Step::Accepted if quote_expiry.is_some_and(|at| now > at) => self.fail("The quote expired before your NPT was locked. Nothing was locked."),
+            // Never by the clock alone: the provider may have locked already (its reply was
+            // lost). The driver asks it (`accepted_after_expiry`).
             Step::AwaitEvmLock | Step::CheckEvmLock | Step::LockingNpt if self.neptune_refund_ms.is_some_and(|ms| now * 1000 >= ms) => {
                 self.step = Step::RefundingNpt;
                 self.line = "The trader did not lock in time. Taking your NPT back.".into();
@@ -754,6 +805,44 @@ mod tests {
             refund_key: if gives_npt { no0x(&SOLVER_EVM) } else { SOLVER_NEPTUNE_KEY.into() },
             expires_at: NOW + 300,
         }
+    }
+
+    /// An accepted swap whose lock reply may have been lost.
+    fn accepted_giver() -> Swap {
+        let mut swap = started(true);
+        let quote = solver_says(&quote_for(&swap, None), &swap);
+        swap.on_quote(&quote, NOW).unwrap();
+        let hash_lock = hex(&evm_htlc::hash_lock(&[3u8; 32]))[2..].to_string();
+        swap.accept(NEPTUNE_KEY, 0, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
+        swap
+    }
+
+    #[test]
+    fn an_accepted_swap_never_ends_by_the_clock_alone() {
+        let mut swap = accepted_giver();
+        let expired = NOW + 301;
+        swap.tick(expired);
+        swap.tick(expired + 10 * H);
+        assert_eq!(swap.step, Step::Accepted, "the provider may have locked: the clock alone decides nothing");
+        // No answer: wait. A lock reported: ask for it again. Nothing locked: fail.
+        assert_eq!(swap.accepted_after_expiry(None, expired), Expired::Wait);
+        assert_eq!(swap.accepted_after_expiry(Some(&json!({"found": false, "tip": 9})), expired), Expired::GoOn);
+        let mut none = accepted_giver();
+        assert_eq!(none.accepted_after_expiry(Some(&json!({"locked": false})), expired), Expired::Fail);
+        assert!(!none.open_ended() && none.line.contains("Nothing was locked"));
+    }
+
+    #[test]
+    fn a_lock_whose_note_never_comes_back_is_refunded_by_its_id() {
+        let mut swap = accepted_giver();
+        swap.lock_asked(&swap.npt_lock_request("10", NOW).unwrap());
+        swap.lock_asked(&swap.npt_lock_request("10", NOW + 60).unwrap());
+        let kept = (NOW + 60 + 7 * H) * 1000;
+        assert_eq!(swap.asked_refund_ms, Some(kept), "the latest refund time asked");
+        let reported = json!({"found": true, "height": 5});
+        assert_eq!(swap.accepted_after_expiry(Some(&reported), kept / 1000 - 1), Expired::GoOn);
+        assert_eq!(swap.accepted_after_expiry(Some(&reported), kept / 1000), Expired::Refund);
+        assert_eq!((swap.step, swap.neptune_refund_ms), (Step::RefundingNpt, Some(kept)));
     }
 
     #[test]
