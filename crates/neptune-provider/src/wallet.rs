@@ -24,7 +24,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use light_core::history::AddressKind;
 use light_core::{rpc, LightWallet, WalletState};
 use light_core::neptune_primitives::network::Network;
@@ -311,7 +311,11 @@ impl Wallets {
                 Err(e) => return Err(e),
             }
         }
-        Ok(tip)
+        // The wallet's own height, never the node's word: a node that states more than it
+        // serves is refused.
+        let height = wallet.state().sync.map_or(0, |s| s.height);
+        ensure!(height >= tip, "the node does not serve the tip it states ({tip}): its blocks stop at {height}");
+        Ok(height)
     }
 
     /// The wallet a claim or a refund is built with. Its keys come from the
@@ -440,9 +444,11 @@ impl Wallets {
         let (mut received, mut spent) = (0, 0);
         let mut proofs_dropped = None;
         let mut retried = false;
+        let mut asked;
         loop {
             let start = wallet.state().sync.map_or(0, |s| s.height + 1);
             let end = tip.min(start.saturating_add(SYNC_STEP - 1));
+            asked = end;
             let mut from = start;
             let mut mismatch = None;
             while from <= end {
@@ -471,29 +477,24 @@ impl Wallets {
             }
         }
         let height = wallet.state().sync.map(|s| s.height);
+        // A node whose blocks stop below what it was asked for, within the tip it states:
+        // nothing from it is kept.
+        if height.unwrap_or(0) < asked {
+            bail!("the node does not serve the tip it states ({tip}): its blocks stop at {}; nothing from it is kept", height.unwrap_or(0));
+        }
         let done = height.is_some_and(|h| h >= tip);
         if done {
             // A rebuild's scan reached the tip: its counters stand from here on.
             wallet.set_rescan_counters(false);
         }
-        self.save_state(network_id, &wallet)?;
-        // At the tip, check its proof ourselves (main net: the only network
-        // with an activation checkpoint compiled in), unless already done.
+        // At the tip, check its proof ourselves (main net: the only network with an
+        // activation checkpoint compiled in) before anything is kept: a tip that fails
+        // leaves the saved state as it was.
         let verifiable = network == Network::Main;
-        // The hash as well as the height: a sibling block at the verified
-        // height is checked, never taken as verified.
-        let already = wallet.state().verified.as_ref().map(|v| (v.height, v.hash)) == wallet.state().sync.map(|s| (s.height, s.hash));
-        if done && verifiable && !already {
-            let synced = height.unwrap_or_default();
-            let tip_block = rpc::parse_block(&node.call(rpc::get_block_request(synced))?)?;
-            let parent = blocks(node, synced - 1, synced - 1)?.into_iter().next().context("the node lacks the parent block")?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(wallet.verify_synced_tip(tip_block, parent, now_ms()))
-                .context("the node's chain did not verify; nothing from it is trusted")?;
-            self.save_state(network_id, &wallet)?;
+        if done && verifiable {
+            verify_at_tip(&mut wallet, node)?;
         }
+        self.save_state(network_id, &wallet)?;
         let verified_height = wallet.state().verified.as_ref().map(|v| v.height);
         Ok(json!({
             "synced_height": height, "tip": tip, "received": received, "spent": spent,
@@ -725,6 +726,23 @@ fn tip_block(node: &dyn Node) -> Result<light_core::neptune_rpc_api::model::wall
     blocks(node, tip, tip)?.into_iter().next().context("the node did not return its tip")
 }
 
+/// Verifies the block the wallet is synced to (main net), unless that very block (height and
+/// hash: a sibling at the verified height is checked, never taken) was verified before.
+pub(crate) fn verify_at_tip(wallet: &mut LightWallet, node: &dyn Node) -> Result<()> {
+    let synced = wallet.state().sync.context("the wallet has no sync point")?;
+    if wallet.state().verified.as_ref().map(|v| (v.height, v.hash)) == Some((synced.height, synced.hash)) {
+        return Ok(());
+    }
+    let tip_block = rpc::parse_block(&node.call(rpc::get_block_request(synced.height))?)?;
+    let parent = blocks(node, synced.height - 1, synced.height - 1)?.into_iter().next().context("the node lacks the parent block")?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(wallet.verify_synced_tip(tip_block, parent, now_ms()))
+        .context("the node's chain did not verify; nothing from it is trusted")?;
+    Ok(())
+}
+
 fn blocks(node: &dyn Node, from: u64, to: u64) -> Result<Vec<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock>> {
     rpc::parse_blocks(&node.call(rpc::get_blocks_request(from, to))?)
 }
@@ -879,6 +897,38 @@ mod tests {
 
     fn balance_of(wallets: &Wallets) -> String {
         wallets.balance("neptune-regtest", test_chain::NETWORK, u64::MAX / 2).unwrap()["balance"]["total"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_node_that_states_more_than_it_serves_is_kept_nothing_of() {
+        use test_chain::{ChainNode, NETWORK, PHRASE};
+        /// States three blocks more than it has.
+        struct Boasts(ChainNode);
+        impl Node for Boasts {
+            fn handle(&self) -> Box<dyn Node + Send> {
+                unreachable!()
+            }
+            fn call(&self, body: String) -> Result<String> {
+                if body.contains("chain_height") {
+                    return Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "height": self.0.tip() + 3 } }).to_string());
+                }
+                self.0.call(body)
+            }
+        }
+        let root = temp_root();
+        let wallets = Wallets::new(Some(root.clone()));
+        let node = ChainNode::new();
+        node.mine(2);
+        wallets.import("neptune-regtest", NETWORK, PHRASE, 0, &node).unwrap();
+        wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        let before = fs::read(root.join("neptune-regtest/state.json")).unwrap();
+        node.mine(4);
+        let err = wallets.sync("neptune-regtest", NETWORK, &Boasts(node.clone())).unwrap_err();
+        assert!(err.to_string().contains("does not serve the tip it states"), "{err:#}");
+        assert_eq!(fs::read(root.join("neptune-regtest/state.json")).unwrap(), before, "nothing from it is kept");
+        let synced = wallets.sync("neptune-regtest", NETWORK, &node).unwrap();
+        assert_eq!(synced["synced_height"].as_u64(), Some(6), "an honest node afterwards: {synced}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

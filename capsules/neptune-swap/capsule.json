@@ -113,6 +113,15 @@
           "operation": "swap_save"
         },
         {
+          "id": "swap.cancel",
+          "description": "Make sure an NPT lock that never reached the chain never can (its input is spent back to you)",
+          "risk": "payment",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "elastos://neptune/*",
+          "operation": "htlc_cancel"
+        },
+        {
           "id": "swap.restore",
           "description": "Find this wallet's swap locks on chain from its seed, after an import or a lost swap file",
           "risk": "write",

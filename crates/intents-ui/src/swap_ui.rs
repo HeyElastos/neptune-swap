@@ -818,10 +818,26 @@ async fn step(
             }
             // A lock that never reached the chain: decided only when this Home's node has blocks
             // from well past the refund time (a node behind or syncing knows too little).
+            // Then it is made impossible (an input it spends is spent back), and the swap ends
+            // only once that spend is settled: a lock held back by a node could still land.
             let tip_at = spent["tip_at_ms"].as_u64().unwrap_or(0);
             if spent["found"] == false && swap.neptune_refund_ms().is_some_and(|ms| tip_at > ms + NPT_NEVER_LANDED_MS) {
-                swap.finish("Your NPT lock never reached the chain; your NPT stayed in your wallet.");
-                return Ok(());
+                let swap_id = swap.swap_id().ok_or("no NPT lock of yours")?.to_string();
+                let cancel = provider("htlc_cancel", network, json!({ "swap_id": swap_id, "fee": intents_protocol::NPT_FEE, "background": true }), token).await?;
+                if cancel["input_spent"] == true {
+                    let depth = cancel["depth"].as_u64().unwrap_or(0);
+                    if depth >= NPT_SETTLED_DEPTH {
+                        swap.finish("Your NPT lock never reached the chain, and now it cannot: your NPT stayed in your wallet.");
+                    } else {
+                        swap.line = format!("Your NPT lock did not reach the chain; making sure it never can ({depth}/{NPT_SETTLED_DEPTH}).");
+                    }
+                    return Ok(());
+                }
+                if cancel["lock_found"] != true {
+                    swap.job = cancel["job"].as_str().map(str::to_string).or(swap.job.take());
+                    swap.line = "Your NPT lock did not reach the chain; making sure it never can.".into();
+                    return Ok(());
+                }
             }
             if swap.submitted_at.is_none_or(|at| now >= at + RESUBMIT_SECS) {
                 let reply = provider("htlc_refund", network, swap.npt_refund_request()?, token).await?;

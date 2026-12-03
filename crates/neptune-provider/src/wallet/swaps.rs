@@ -36,10 +36,20 @@ struct Lock {
     secret: String,
     note: HtlcNote,
     refund_index: u64,
-    /// The node's tip when the lock was sent: the lock lands after it.
+    /// The wallet's own height when the lock was sent: the lock lands after it.
     sent_at_height: u64,
     located: Option<Located>,
+    /// The index-set hashes of the coins the lock spends: if it never lands, one is spent
+    /// back, which makes the lock impossible.
+    #[serde(default)]
+    inputs: Vec<String>,
+    /// When that spend back was last sent (ms).
+    #[serde(default)]
+    cancel_sent_ms: Option<u64>,
 }
+
+/// How often a spend back is sent again while it has not landed.
+const CANCEL_RESEND_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Book {
@@ -231,7 +241,12 @@ impl Wallets {
         };
         let mut wallet = self.load(network_id, network)?.context("no wallet")?;
         let tip = self.catch_up(network_id, &mut wallet, node)?;
+        // On main net a swap starts only from a tip this wallet verified.
+        if network == Network::Main {
+            super::verify_at_tip(&mut wallet, node).context("a swap starts only from a tip this wallet verified")?;
+        }
         let plan = wallet.plan_spend(amount, fee, now_ms)?;
+        let inputs: Vec<String> = plan.coins.iter().map(|&i| wallet.state().coins[i].index_set_hash.to_hex()).collect();
         // The wallet's own membership proofs when it has them: the node then
         // does not learn which coins fund the lock.
         let basis = match wallet.own_basis(&plan) {
@@ -257,7 +272,7 @@ impl Wallets {
         // Keep the secret before anything is sent: a lock whose secret was
         // lost could only be refunded.
         let id = hex(&hash_lock)[..16].to_string();
-        book.locks.push(Lock { id: id.clone(), secret: hex(&secret), note: note.clone(), refund_index, sent_at_height: tip, located: None });
+        book.locks.push(Lock { id: id.clone(), secret: hex(&secret), note: note.clone(), refund_index, sent_at_height: tip, located: None, inputs, cancel_sent_ms: None });
         self.save_book(network_id, &book)?;
         let reply = json!({ "swap_id": id, "hash_lock": hex(&hash_lock), "note": note, "from_height": tip });
         match proving {
@@ -422,6 +437,65 @@ impl Wallets {
         }
     }
 
+    /// For a lock of this wallet's that has not shown up well past its refund time: makes
+    /// sure it never can. The lock is looked for first (found: refund it, `lock_found`). Else
+    /// an input it spends that is spent by a block holding no output of the lock is the
+    /// answer (`input_spent`, with its depth: the lock can no longer land). Else one input is
+    /// spent back to this wallet, whole, sent again every ten minutes (`sent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn htlc_cancel(&self, network_id: &str, network: Network, swap_id: &str, fee: &str, now_ms: u64, node: &dyn Node, proving: Proving) -> Result<Value> {
+        let tip = view::tip_now(node)?;
+        if self.locate_own(network_id, swap_id, &tip, node)?.is_some() {
+            return Ok(json!({ "lock_found": true }));
+        }
+        let lock = self.book(network_id)?.locks.into_iter().find(|l| l.id == swap_id).context("no such swap")?;
+        ensure!(!lock.inputs.is_empty(), "this lock was made before its inputs were kept: it can only be refunded");
+        let mut wallet = self.load(network_id, network)?.context("no wallet")?;
+        self.catch_up(network_id, &mut wallet, node)?;
+        self.save_state(network_id, &wallet)?;
+        for coin in wallet.state().coins.iter().filter(|c| lock.inputs.contains(&c.index_set_hash.to_hex())) {
+            let Some(height) = coin.spent_height else { continue };
+            let block = super::blocks(node, height, height)?;
+            if locate(&lock.note, &block).is_some() {
+                // Spent by the lock itself: the lock is on chain after all.
+                return Ok(json!({ "lock_found": true }));
+            }
+            return Ok(json!({ "input_spent": true, "height": height, "depth": tip.height.saturating_sub(height) + 1 }));
+        }
+        if lock.cancel_sent_ms.is_some_and(|at| now_ms < at + CANCEL_RESEND_MS) {
+            return Ok(json!({ "sent": true, "waiting": true }));
+        }
+        let first = light_core::neptune_wallet::twenty_first::prelude::Digest::try_from_hex(&lock.inputs[0])?;
+        let plan = wallet.plan_coin(first, fee)?;
+        let basis = match wallet.own_basis(&plan) {
+            Some(own) => own,
+            None => wallet.node_basis(&plan, rpc::parse_membership_snapshot(&node.call(rpc::restore_membership_proof_request(plan.index_sets.clone()))?)?)?,
+        };
+        let to = wallet.receiving_address()?;
+        let (details, _) = wallet.build_payment(&to, &plan, basis, now_ms)?;
+        self.save_state(network_id, &wallet)?;
+        let mut book = self.book(network_id)?;
+        if let Some(l) = book.locks.iter_mut().find(|l| l.id == swap_id) {
+            l.cancel_sent_ms = Some(now_ms);
+        }
+        self.save_book(network_id, &book)?;
+        let reply = json!({ "sent": true });
+        match proving {
+            Proving::Wait => {
+                prove_and_submit(&details, node)?;
+                Ok(reply)
+            }
+            Proving::Background => {
+                let mut jobs = self.jobs.lock().map_err(|_| anyhow::anyhow!("jobs lock"))?;
+                ensure!(!Self::proving(&jobs, network_id), "a transaction is still being proven; wait for it first");
+                let job = Self::spawn_job(&mut jobs, network_id, details.primitive_witness(), network, node, None, reply.clone(), now_ms);
+                let mut reply = reply;
+                reply["job"] = json!(job);
+                Ok(reply)
+            }
+        }
+    }
+
     /// Whether a lock (this wallet's own by `swap_id`, or a counterparty's `note`) has been
     /// spent on chain, and how deep that spend is.
     pub fn htlc_spent(&self, network_id: &str, swap_id: Option<&str>, note: Option<HtlcNote>, from_height: u64, node: &dyn Node) -> Result<Value> {
@@ -548,7 +622,7 @@ impl Wallets {
                 for bytes in block_records(block) {
                     if let Some(own) = lock_note::open_own(&record_key, &bytes).and_then(|p| serde_json::from_slice::<OwnRecord>(&p).ok()) {
                         let id = own.note.hash_lock.get(..16).unwrap_or_default().to_string();
-                        found_locks.push(Lock { id, secret: own.secret, note: own.note, refund_index: own.refund_index, sent_at_height: height.saturating_sub(1), located: None });
+                        found_locks.push(Lock { id, secret: own.secret, note: own.note, refund_index: own.refund_index, sent_at_height: height.saturating_sub(1), located: None, inputs: vec![], cancel_sent_ms: None });
                         continue;
                     }
                     for (key, index) in &keys {
@@ -724,5 +798,33 @@ mod tests {
         for r in [giver_root, receiver_root] {
             fs::remove_dir_all(r).unwrap();
         }
+    }
+
+    #[test]
+    fn a_lock_on_chain_is_never_cancelled_and_one_without_inputs_only_refunded() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let dir = root("cancel");
+        let wallets = Wallets::new(Some(dir.clone()));
+        wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+        wallets.new_book(NET).unwrap();
+        let wallet = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let (secret, hash_lock) = new_secret();
+        let landed = note(&wallet, &wallet.swap_lock(5).to_hex(), &hash_lock);
+        let lost = note(&wallet, &wallet.swap_lock(6).to_hex(), &new_secret().1);
+        let lock = |note: &HtlcNote, inputs: Vec<String>| Lock {
+            id: note.hash_lock[..16].to_string(), secret: hex(&secret), note: note.clone(), refund_index: 0,
+            sent_at_height: 2, located: None, inputs, cancel_sent_ms: None,
+        };
+        let mut book = wallets.book(NET).unwrap();
+        book.locks = vec![lock(&landed, vec!["00".repeat(40)]), lock(&lost, vec![])];
+        wallets.save_book(NET, &book).unwrap();
+        node.block_with(vec![landed.addition_record()], vec![]);
+        node.mine(1);
+        let found = wallets.htlc_cancel(NET, NETWORK, &landed.hash_lock[..16], "0.01", 0, &node, Proving::Wait).unwrap();
+        assert_eq!(found["lock_found"], true, "{found}");
+        let err = wallets.htlc_cancel(NET, NETWORK, &lost.hash_lock[..16], "0.01", 0, &node, Proving::Wait).unwrap_err();
+        assert!(err.to_string().contains("can only be refunded"), "{err:#}");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

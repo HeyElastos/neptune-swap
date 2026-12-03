@@ -94,6 +94,14 @@ enum Request {
         #[serde(default)]
         one_key: bool,
     },
+    /// Makes a lock of this wallet's that never showed up impossible (see `Wallets::htlc_cancel`).
+    HtlcCancel {
+        network: String,
+        swap_id: String,
+        fee: String,
+        #[serde(default)]
+        background: bool,
+    },
     /// Finds this wallet's swap locks on chain from its seed (see `Wallets::htlc_restore`).
     HtlcRestore {
         network: String,
@@ -362,6 +370,10 @@ impl Provider {
                 w.wallets.send(&n.id, n.chain, &to, &amount, &fee, now_ms(), &HttpNode(n.rpc.clone()))
             }),
             Request::HtlcClaimLock { network, one_key } => self.swap_start(&network, |w, n| w.wallets.htlc_claim_lock(&n.id, n.chain, one_key)),
+            // Like a refund: it only takes back what this wallet locked.
+            Request::HtlcCancel { network, swap_id, fee, background } => self.wallet(&network, |w, n| {
+                w.wallets.htlc_cancel(&n.id, n.chain, &swap_id, &fee, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
+            }),
             // Outside the swap-start rule: a restore only finds what is already locked.
             Request::HtlcRestore { network, search_keys } => {
                 self.wallet(&network, |w, n| w.wallets.htlc_restore(&n.id, n.chain, search_keys, &HttpNode(n.rpc.clone())))

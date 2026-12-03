@@ -7,6 +7,7 @@
 //! so the wallet's own proofs are used whenever every planned coin has one.
 
 use anyhow::{bail, ensure, Context, Result};
+use tasm_lib::prelude::Digest;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_consensus::transaction::validity::proof_collection::ProofCollection;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
@@ -88,6 +89,21 @@ impl LightWallet {
         }
         let index_sets = chosen.iter().map(|&i| index_set_of(&self.state.coins[i])).collect();
         Ok(SpendPlan { coins: chosen, index_sets, amount, fee })
+    }
+
+    /// Spends the one unspent coin whose index set hashes to `index_set_hash`, whole, less
+    /// `fee`: how a lock that never landed is made impossible (its input spent back).
+    pub fn plan_coin(&self, index_set_hash: Digest, fee: &str) -> Result<SpendPlan> {
+        let fee = parse_amount(fee)?;
+        let i = self
+            .state
+            .coins
+            .iter()
+            .position(|c| c.index_set_hash == index_set_hash && c.spent_height.is_none())
+            .context("that coin is not unspent in this wallet")?;
+        let amount = self.state.coins[i].utxo.get_native_currency_amount() + -fee;
+        ensure!(amount.is_positive(), "the fee would take the whole coin");
+        Ok(SpendPlan { coins: vec![i], index_sets: vec![index_set_of(&self.state.coins[i])], amount, fee })
     }
 
     /// The wallet's own basis for `plan`, when it keeps the mutator set and

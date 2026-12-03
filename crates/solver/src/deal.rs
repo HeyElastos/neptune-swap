@@ -469,13 +469,26 @@ impl Deal {
                 // past the refund time. The provider keeps the lock, so it can still be refunded.
                 if status["found"] == false {
                     let tip_at = c.neptune.call("htlc_spent", json!({ "swap_id": swap_id }))?["tip_at_ms"].as_u64().unwrap_or(0);
-                    if tip_at > self.neptune_refund_ms + NPT_NEVER_LANDED_MS {
-                        self.stage = Stage::Failed;
-                        self.line = "our NPT lock never reached the chain; nothing to refund".into();
-                    } else {
+                    if tip_at <= self.neptune_refund_ms + NPT_NEVER_LANDED_MS {
                         self.line = "our NPT lock is not on chain; waiting before refunding".into();
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    // Made impossible (an input spent back); the deal ends only once that
+                    // spend is settled: a lock held back by a node could still land.
+                    let cancel = c.neptune.call("htlc_cancel", json!({ "swap_id": swap_id, "fee": NPT_FEE }))?;
+                    if cancel["input_spent"] == true {
+                        if cancel["depth"].as_u64().unwrap_or(0) >= NPT_SETTLED_DEPTH {
+                            self.stage = Stage::Failed;
+                            self.line = "our NPT lock never reached the chain, and now cannot".into();
+                        } else {
+                            self.line = "our NPT lock's input is spent back; waiting for it to settle".into();
+                        }
+                        return Ok(None);
+                    }
+                    if cancel["lock_found"] != true {
+                        self.line = "our NPT lock is not on chain; its input is being spent back".into();
+                        return Ok(None);
+                    }
                 }
                 // Spent already (the user's claim, or a refund that went out before): nothing
                 // to send, the deal ends on what the chain shows.
@@ -815,13 +828,18 @@ mod tests {
 
     /// A provider that answers `htlc_status` and `htlc_spent` as given and logs every op it is asked.
     fn fake_provider(name: &str, status: &str, spent: &str) -> Provider {
+        fake_provider_with(name, status, spent, "{}")
+    }
+
+    /// As [`fake_provider`], answering `htlc_cancel` with `cancel`.
+    fn fake_provider_with(name: &str, status: &str, spent: &str, cancel: &str) -> Provider {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("solver-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("provider");
         let ok = r#"{"status":"ok","data":{}}"#;
         let secret = "77".repeat(32);
-        std::fs::write(&script, format!("#!/bin/sh\nread l\necho \"$l\" >> \"$NEPTUNE_PROVIDER_DATA/ops\"\ncase \"$l\" in *htlc_secret*) echo '{{\"status\":\"ok\",\"data\":{{\"secret\":\"{secret}\"}}}}';; *htlc_status*) echo '{{\"status\":\"ok\",\"data\":{status}}}';; *htlc_spent*) echo '{{\"status\":\"ok\",\"data\":{spent}}}';; *) echo '{ok}';; esac\n")).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\nread l\necho \"$l\" >> \"$NEPTUNE_PROVIDER_DATA/ops\"\ncase \"$l\" in *htlc_cancel*) echo '{{\"status\":\"ok\",\"data\":{cancel}}}';; *htlc_secret*) echo '{{\"status\":\"ok\",\"data\":{{\"secret\":\"{secret}\"}}}}';; *htlc_status*) echo '{{\"status\":\"ok\",\"data\":{status}}}';; *htlc_spent*) echo '{{\"status\":\"ok\",\"data\":{spent}}}';; *) echo '{ok}';; esac\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         Provider { binary: script, data: dir, network: "neptune-regtest".into(), config: String::new() }
     }
@@ -891,20 +909,30 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_lock_never_on_chain_closes_the_deal_only_well_past_its_refund_time() {
+    fn a_kept_lock_never_on_chain_closes_the_deal_only_once_its_input_is_spent_back() {
         let evm = Node::local("http://127.0.0.1:1").unwrap();
         let wallet = Wallet::from_hex(&"11".repeat(32)).unwrap();
         let key = SigningKey::from_bytes(&[7; 32]);
-        for (name, past, stage) in [("early", 0, Stage::AwaitEvm), ("late", 1, Stage::Failed)] {
+        let settled = format!(r#"{{"input_spent":true,"depth":{NPT_SETTLED_DEPTH}}}"#);
+        // (name, past the wait, what htlc_cancel answers, stage after, cancel asked)
+        let cases = [
+            ("early", 0, "{}", Stage::AwaitEvm, false),
+            ("spending back", 1, r#"{"sent":true}"#, Stage::AwaitEvm, true),
+            ("spent back, shallow", 1, r#"{"input_spent":true,"depth":1}"#, Stage::AwaitEvm, true),
+            ("spent back, settled", 1, settled.as_str(), Stage::Failed, true),
+        ];
+        for (name, past, cancel, stage, asked) in cases {
             let tip_at_ms = 1_000 + NPT_NEVER_LANDED_MS + past;
             let spent = format!(r#"{{"found":false,"spent":false,"tip":5,"tip_at_ms":{tip_at_ms}}}"#);
-            let provider = fake_provider(name, r#"{"found":false,"tip":5}"#, &spent);
+            let provider = fake_provider_with(&name.replace([' ', ','], "-"), r#"{"found":false,"tip":5}"#, &spent, cancel);
             let mut deal = a_deal();
             std::mem::swap(&mut deal.intent.body.give, &mut deal.intent.body.want);
             (deal.stage, deal.swap_id, deal.neptune_refund_ms) = (Stage::AwaitEvm, Some("aa".repeat(8)), 1_000);
             deal.poll(&key, Net::Test, &Chains { neptune: &provider, evm: &evm, wallet: &wallet }).unwrap();
             assert_eq!(deal.stage, stage, "{name}: {}", deal.line);
-            assert!(!std::fs::read_to_string(provider.data.join("ops")).unwrap().contains("htlc_refund"), "{name}: no refund");
+            let ops = std::fs::read_to_string(provider.data.join("ops")).unwrap();
+            assert_eq!(ops.contains("htlc_cancel"), asked, "{name}");
+            assert!(!ops.contains("htlc_refund"), "{name}: no refund of a lock not on chain");
             std::fs::remove_dir_all(provider.data).unwrap();
         }
     }

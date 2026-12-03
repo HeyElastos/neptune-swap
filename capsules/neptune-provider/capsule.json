@@ -70,7 +70,8 @@
           "wallet_send",
           "htlc_lock",
           "htlc_claim",
-          "htlc_refund"
+          "htlc_refund",
+          "htlc_cancel"
         ]
       },
       {
@@ -147,6 +148,15 @@
           "audit": "summary",
           "resource": "elastos://neptune/*",
           "operation": "wallet_sync"
+        },
+        {
+          "id": "swap.cancel",
+          "description": "Spend back an input of this wallet's own lock that never reached the chain, so it never can",
+          "risk": "payment",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "elastos://neptune/*",
+          "operation": "htlc_cancel"
         },
         {
           "id": "swap.restore",
