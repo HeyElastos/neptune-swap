@@ -42,15 +42,38 @@ use bitcoin::transaction::Version;
 use bitcoin::{Address, Amount, Network, OutPoint, PublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 
 
+/// The terms of one lock. Fields are private: [`Htlc::new`]'s checks always hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Htlc {
     /// SHA-256 of the 32-byte secret.
-    pub hash_lock: [u8; 32],
+    hash_lock: [u8; 32],
     /// Who claims with the secret, and who takes it back once the median time passes
     /// `refund_after` (Unix seconds).
-    pub receiver: PublicKey,
-    pub sender: PublicKey,
-    pub refund_after: u32,
+    receiver: PublicKey,
+    sender: PublicKey,
+    refund_after: u32,
+    /// The least the lock must hold, as agreed: a claim reveals the secret only for a
+    /// funding of at least this.
+    amount: Amount,
+}
+
+/// A funding output of a lock, checked on its transaction: this lock's script, at least the
+/// agreed amount. Only [`Htlc::verify_funding`] makes one, and claims and refunds take only
+/// this: no secret is revealed for an outpoint or a value that was not checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Funded {
+    outpoint: OutPoint,
+    value: Amount,
+}
+
+impl Funded {
+    pub fn outpoint(&self) -> OutPoint {
+        self.outpoint
+    }
+
+    pub fn value(&self) -> Amount {
+        self.value
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,14 +84,38 @@ pub enum Error {
     WrongSecret,
     /// The fee would leave less than dust (or more than half the value would go to fees).
     BadFee,
+    /// The output is not this lock's, or holds less than the agreed amount.
+    NotFunded,
 }
 
 impl Htlc {
-    pub fn new(hash_lock: [u8; 32], receiver: PublicKey, sender: PublicKey, refund_after: u32) -> Result<Self, Error> {
-        if !receiver.compressed || !sender.compressed || receiver == sender || refund_after < 500_000_000 {
+    pub fn new(hash_lock: [u8; 32], receiver: PublicKey, sender: PublicKey, refund_after: u32, amount: Amount) -> Result<Self, Error> {
+        if !receiver.compressed || !sender.compressed || receiver == sender || refund_after < 500_000_000 || amount == Amount::ZERO {
             return Err(Error::BadTerms);
         }
-        Ok(Self { hash_lock, receiver, sender, refund_after })
+        Ok(Self { hash_lock, receiver, sender, refund_after, amount })
+    }
+
+    pub fn hash_lock(&self) -> [u8; 32] {
+        self.hash_lock
+    }
+
+    pub fn refund_after(&self) -> u32 {
+        self.refund_after
+    }
+
+    pub fn amount(&self) -> Amount {
+        self.amount
+    }
+
+    /// Checks output `vout` of `tx` (the funding, as read from the chain): this lock's script
+    /// and at least the agreed amount.
+    pub fn verify_funding(&self, tx: &Transaction, vout: u32) -> Result<Funded, Error> {
+        let out = tx.output.get(vout as usize).ok_or(Error::NotFunded)?;
+        if out.script_pubkey != self.script_pubkey() || out.value < self.amount {
+            return Err(Error::NotFunded);
+        }
+        Ok(Funded { outpoint: OutPoint { txid: tx.compute_txid(), vout }, value: out.value })
     }
 
     pub fn script(&self) -> ScriptBuf {
@@ -128,11 +175,12 @@ fn sign(tx: &Transaction, htlc: &Htlc, value: Amount, key: &SecretKey) -> Vec<u8
 
 /// The receiver's claim with the secret. Replaceable (RBF), so its fee can be raised near the
 /// refund time.
-pub fn claim(htlc: &Htlc, outpoint: OutPoint, value: Amount, to: ScriptBuf, fee: Amount, secret: &[u8; 32], key: &SecretKey) -> Result<Transaction, Error> {
+pub fn claim(htlc: &Htlc, funded: &Funded, to: ScriptBuf, fee: Amount, secret: &[u8; 32], key: &SecretKey) -> Result<Transaction, Error> {
     if hash_lock(secret) != htlc.hash_lock {
         return Err(Error::WrongSecret);
     }
-    let mut tx = spend(outpoint, value, to, fee, LockTime::ZERO, Sequence::ENABLE_RBF_NO_LOCKTIME)?;
+    let value = funded.value;
+    let mut tx = spend(funded.outpoint, value, to, fee, LockTime::ZERO, Sequence::ENABLE_RBF_NO_LOCKTIME)?;
     let sig = sign(&tx, htlc, value, key);
     tx.input[0].witness = Witness::from_slice(&[sig, secret.to_vec(), vec![1], htlc.script().into_bytes()]);
     Ok(tx)
@@ -140,9 +188,10 @@ pub fn claim(htlc: &Htlc, outpoint: OutPoint, value: Amount, to: ScriptBuf, fee:
 
 /// The sender's refund: its lock time is the refund time, so it can first be mined once the
 /// median time past is above it (a non-final sequence makes the lock time count).
-pub fn refund(htlc: &Htlc, outpoint: OutPoint, value: Amount, to: ScriptBuf, fee: Amount, key: &SecretKey) -> Result<Transaction, Error> {
+pub fn refund(htlc: &Htlc, funded: &Funded, to: ScriptBuf, fee: Amount, key: &SecretKey) -> Result<Transaction, Error> {
     let lock_time = LockTime::from_time(htlc.refund_after).expect("checked in new");
-    let mut tx = spend(outpoint, value, to, fee, lock_time, Sequence::ENABLE_RBF_NO_LOCKTIME)?;
+    let value = funded.value;
+    let mut tx = spend(funded.outpoint, value, to, fee, lock_time, Sequence::ENABLE_RBF_NO_LOCKTIME)?;
     let sig = sign(&tx, htlc, value, key);
     tx.input[0].witness = Witness::from_slice(&[sig, vec![], htlc.script().into_bytes()]);
     Ok(tx)
@@ -183,11 +232,22 @@ mod tests {
     /// 2027-01-15, Unix seconds.
     const REFUND: u32 = 1_800_000_000;
 
-    fn setup() -> (Htlc, SecretKey, SecretKey, OutPoint) {
+    /// A transaction paying `value` to `htlc` at output 1.
+    fn funding(htlc: &Htlc, value: Amount) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn { previous_output: OutPoint { txid: Txid::all_zeros(), vout: 0 }, script_sig: ScriptBuf::new(), sequence: Sequence::MAX, witness: Witness::new() }],
+            output: vec![TxOut { value: Amount::from_sat(5_000), script_pubkey: to() }, TxOut { value, script_pubkey: htlc.script_pubkey() }],
+        }
+    }
+
+    fn setup() -> (Htlc, SecretKey, SecretKey, Funded) {
         let (rk, receiver) = key(1);
         let (sk, sender) = key(2);
-        let htlc = Htlc::new(hash_lock(&SECRET), receiver, sender, REFUND).unwrap();
-        (htlc, rk, sk, OutPoint { txid: Txid::all_zeros(), vout: 0 })
+        let htlc = Htlc::new(hash_lock(&SECRET), receiver, sender, REFUND, VALUE).unwrap();
+        let funded = htlc.verify_funding(&funding(&htlc, VALUE), 1).unwrap();
+        (htlc, rk, sk, funded)
     }
 
     /// Bitcoin Core's own script check of `tx` spending the lock.
@@ -203,27 +263,27 @@ mod tests {
     #[test]
     fn the_receiver_claims_with_the_secret_and_the_claim_reveals_it() {
         let (htlc, rk, _, out) = setup();
-        let tx = claim(&htlc, out, VALUE, to(), FEE, &SECRET, &rk).unwrap();
+        let tx = claim(&htlc, &out, to(), FEE, &SECRET, &rk).unwrap();
         assert!(verify(&tx, &htlc));
         assert_eq!(secret_from_witness(&tx, &htlc), Some(SECRET));
-        assert_eq!(claim(&htlc, out, VALUE, to(), FEE, &[8; 32], &rk), Err(Error::WrongSecret));
+        assert_eq!(claim(&htlc, &out, to(), FEE, &[8; 32], &rk), Err(Error::WrongSecret));
     }
 
     #[test]
     fn only_the_receiver_and_only_with_exactly_32_bytes() {
         let (htlc, rk, sk, out) = setup();
         // The sender's signature on the claim path fails.
-        let by_sender = claim(&htlc, out, VALUE, to(), FEE, &SECRET, &sk).unwrap();
+        let by_sender = claim(&htlc, &out, to(), FEE, &SECRET, &sk).unwrap();
         assert!(!verify(&by_sender, &htlc));
         // A wrong secret, forced into the witness, fails.
-        let mut wrong = claim(&htlc, out, VALUE, to(), FEE, &SECRET, &rk).unwrap();
+        let mut wrong = claim(&htlc, &out, to(), FEE, &SECRET, &rk).unwrap();
         let items: Vec<Vec<u8>> = wrong.input[0].witness.iter().map(|i| i.to_vec()).collect();
         wrong.input[0].witness = Witness::from_slice(&[items[0].clone(), vec![8; 32], vec![1], items[3].clone()]);
         assert!(!verify(&wrong, &htlc));
         // A 33-byte "secret" whose hash we pretend matches: a lock built on it refuses at OP_SIZE.
         let long = [7u8; 33];
         let long_lock = Htlc { hash_lock: sha256::Hash::hash(&long).to_byte_array(), ..htlc.clone() };
-        let mut tx = spend(out, VALUE, to(), FEE, LockTime::ZERO, Sequence::ENABLE_RBF_NO_LOCKTIME).unwrap();
+        let mut tx = spend(out.outpoint(), VALUE, to(), FEE, LockTime::ZERO, Sequence::ENABLE_RBF_NO_LOCKTIME).unwrap();
         let sig = sign(&tx, &long_lock, VALUE, &rk);
         tx.input[0].witness = Witness::from_slice(&[sig, long.to_vec(), vec![1], long_lock.script().into_bytes()]);
         assert!(!verify(&tx, &long_lock), "OP_SIZE 32 refuses a longer preimage");
@@ -232,50 +292,51 @@ mod tests {
     #[test]
     fn the_sender_refunds_only_from_the_time_on() {
         let (htlc, rk, sk, out) = setup();
-        let tx = refund(&htlc, out, VALUE, to(), FEE, &sk).unwrap();
+        let tx = refund(&htlc, &out, to(), FEE, &sk).unwrap();
         assert!(verify(&tx, &htlc));
         assert_eq!(tx.lock_time, LockTime::from_time(REFUND).unwrap());
         assert_eq!(secret_from_witness(&tx, &htlc), None, "a refund reveals nothing");
         // An earlier lock time is refused by CHECKLOCKTIMEVERIFY.
-        let mut early = refund(&htlc, out, VALUE, to(), FEE, &sk).unwrap();
+        let mut early = refund(&htlc, &out, to(), FEE, &sk).unwrap();
         early.lock_time = LockTime::from_time(REFUND - 1).unwrap();
         let sig = sign(&early, &htlc, VALUE, &sk);
         early.input[0].witness = Witness::from_slice(&[sig, vec![], htlc.script().into_bytes()]);
         assert!(!verify(&early, &htlc));
         // A final sequence switches the lock time off: refused.
-        let mut fin = refund(&htlc, out, VALUE, to(), FEE, &sk).unwrap();
+        let mut fin = refund(&htlc, &out, to(), FEE, &sk).unwrap();
         fin.input[0].sequence = Sequence::MAX;
         let sig = sign(&fin, &htlc, VALUE, &sk);
         fin.input[0].witness = Witness::from_slice(&[sig, vec![], htlc.script().into_bytes()]);
         assert!(!verify(&fin, &htlc));
         // The receiver cannot take the refund path.
-        assert!(!verify(&refund(&htlc, out, VALUE, to(), FEE, &rk).unwrap(), &htlc));
+        assert!(!verify(&refund(&htlc, &out, to(), FEE, &rk).unwrap(), &htlc));
     }
 
     #[test]
     fn any_claim_flag_still_yields_the_secret_and_signatures_bind_the_amount() {
         let (htlc, rk, _, out) = setup();
-        let mut tx = claim(&htlc, out, VALUE, to(), FEE, &SECRET, &rk).unwrap();
+        let mut tx = claim(&htlc, &out, to(), FEE, &SECRET, &rk).unwrap();
         let items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(|i| i.to_vec()).collect();
         tx.input[0].witness = Witness::from_slice(&[items[0].clone(), items[1].clone(), vec![2], items[3].clone()]);
         assert!(verify(&tx, &htlc), "any non-zero flag takes the claim path by consensus");
         assert_eq!(secret_from_witness(&tx, &htlc), Some(SECRET), "and the secret is still read");
         // A signature made for another amount does not verify.
-        let wrong_amount = claim(&htlc, out, VALUE + Amount::from_sat(1), to(), FEE, &SECRET, &rk).unwrap();
+        let more = Funded { value: VALUE + Amount::from_sat(1), ..out };
+        let wrong_amount = claim(&htlc, &more, to(), FEE, &SECRET, &rk).unwrap();
         assert!(!verify(&wrong_amount, &htlc));
     }
 
     #[test]
     fn fees_never_eat_the_lock() {
         let (htlc, rk, sk, out) = setup();
-        assert_eq!(claim(&htlc, out, VALUE, to(), VALUE, &SECRET, &rk), Err(Error::BadFee));
-        assert_eq!(claim(&htlc, out, VALUE, to(), VALUE - Amount::from_sat(100), &SECRET, &rk), Err(Error::BadFee), "dust left");
+        assert_eq!(claim(&htlc, &out, to(), VALUE, &SECRET, &rk), Err(Error::BadFee));
+        assert_eq!(claim(&htlc, &out, to(), VALUE - Amount::from_sat(100), &SECRET, &rk), Err(Error::BadFee), "dust left");
         // Dust depends on the output: 500 sat left relays to P2WPKH (294), not to P2PKH (546).
-        let (value, fee) = (Amount::from_sat(1_000), Amount::from_sat(500));
+        let (small, fee) = (Funded { value: Amount::from_sat(1_000), ..out }, Amount::from_sat(500));
         let p2pkh = ScriptBuf::new_p2pkh(&key(9).1.pubkey_hash());
-        assert!(claim(&htlc, out, value, to(), fee, &SECRET, &rk).is_ok());
-        assert_eq!(claim(&htlc, out, value, p2pkh, fee, &SECRET, &rk), Err(Error::BadFee), "P2PKH dust left");
-        assert_eq!(refund(&htlc, out, VALUE, to(), Amount::from_sat(60_000), &sk), Err(Error::BadFee), "more than half to fees");
+        assert!(claim(&htlc, &small, to(), fee, &SECRET, &rk).is_ok());
+        assert_eq!(claim(&htlc, &small, p2pkh, fee, &SECRET, &rk), Err(Error::BadFee), "P2PKH dust left");
+        assert_eq!(refund(&htlc, &out, to(), Amount::from_sat(60_000), &sk), Err(Error::BadFee), "more than half to fees");
     }
 
     #[test]
@@ -283,15 +344,30 @@ mod tests {
         let (_, receiver) = key(1);
         let (_, sender) = key(2);
         let uncompressed = PublicKey { compressed: false, ..receiver };
-        assert!(Htlc::new([0; 32], uncompressed, sender, REFUND).is_err());
-        assert!(Htlc::new([0; 32], receiver, sender, 499_999_999).is_err(), "a height, not a time");
-        assert!(Htlc::new([0; 32], receiver, sender, 500_000_000).is_ok());
-        assert!(Htlc::new([0; 32], receiver, receiver, REFUND).is_err(), "two different parties");
-        let htlc = Htlc::new([0xab; 32], receiver, sender, REFUND).unwrap();
+        assert!(Htlc::new([0; 32], uncompressed, sender, REFUND, VALUE).is_err());
+        assert!(Htlc::new([0; 32], receiver, sender, 499_999_999, VALUE).is_err(), "a height, not a time");
+        assert!(Htlc::new([0; 32], receiver, sender, 500_000_000, VALUE).is_ok());
+        assert!(Htlc::new([0; 32], receiver, sender, REFUND, Amount::ZERO).is_err(), "an amount");
+        assert!(Htlc::new([0; 32], receiver, receiver, REFUND, VALUE).is_err(), "two different parties");
+        let htlc = Htlc::new([0xab; 32], receiver, sender, REFUND, VALUE).unwrap();
         let asm = htlc.script().to_asm_string();
         assert!(asm.starts_with("OP_IF OP_SIZE OP_PUSHBYTES_1 20 OP_EQUALVERIFY OP_SHA256 OP_PUSHBYTES_32 abab"), "{asm}");
         assert!(asm.contains("OP_ELSE OP_PUSHBYTES_4 00d2496b OP_CLTV OP_DROP OP_PUSHBYTES_33"), "{asm}");
         assert!(asm.ends_with("OP_ENDIF OP_CHECKSIG"), "{asm}");
         assert!(htlc.address(Network::Regtest).to_string().starts_with("bcrt1q"));
+    }
+
+    #[test]
+    fn no_claim_without_a_funding_of_this_script_and_the_agreed_amount() {
+        let (htlc, rk, _, _) = setup();
+        let short = funding(&htlc, VALUE - Amount::from_sat(1));
+        assert_eq!(htlc.verify_funding(&short, 1), Err(Error::NotFunded), "less than agreed");
+        assert_eq!(htlc.verify_funding(&short, 0), Err(Error::NotFunded), "not this lock's script");
+        assert_eq!(htlc.verify_funding(&short, 2), Err(Error::NotFunded), "no such output");
+        let more = funding(&htlc, VALUE + Amount::from_sat(5));
+        let funded = htlc.verify_funding(&more, 1).unwrap();
+        assert_eq!((funded.outpoint().txid, funded.value()), (more.compute_txid(), VALUE + Amount::from_sat(5)));
+        let tx = claim(&htlc, &funded, to(), FEE, &SECRET, &rk).unwrap();
+        assert_eq!(tx.input[0].previous_output, funded.outpoint());
     }
 }
