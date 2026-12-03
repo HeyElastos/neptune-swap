@@ -1,7 +1,45 @@
+diff --git a/capsules/chain-provider/src/config.rs b/capsules/chain-provider/src/config.rs
+index d8dc0e77..04f3b282 100644
+--- a/capsules/chain-provider/src/config.rs
++++ b/capsules/chain-provider/src/config.rs
+@@ -68,6 +68,24 @@ pub(super) fn default_networks() -> Vec<ChainNetwork> {
+     ]
+ }
+ 
++/// A second, independent source for an EVM network, when one is configured
++/// (`BASE_SECOND_RPC_URL`): the same chain under `<id>-second`, which an app reads to check
++/// what the first source says before it acts (a lock, a reveal, a refund).
++pub(super) fn with_second_sources(mut networks: Vec<ChainNetwork>) -> Vec<ChainNetwork> {
++    if let Ok(url) = env::var("BASE_SECOND_RPC_URL") {
++        if let Some(base) = networks.iter().find(|n| n.id == "base-mainnet").cloned() {
++            networks.push(ChainNetwork {
++                id: "base-mainnet-second".to_string(),
++                display_name: "Base (second source)".to_string(),
++                provider: "Base (second source)".to_string(),
++                rpc_url: url,
++                ..base
++            });
++        }
++    }
++    networks
++}
++
+ pub(super) fn validate_networks(networks: &[ChainNetwork]) -> Result<(), String> {
+     if networks.is_empty() {
+         return Err("at least one network is required".to_string());
 diff --git a/capsules/chain-provider/src/main.rs b/capsules/chain-provider/src/main.rs
-index 1edae0f1..fafbc50e 100644
+index 1edae0f1..3c082c9c 100644
 --- a/capsules/chain-provider/src/main.rs
 +++ b/capsules/chain-provider/src/main.rs
+@@ -83,7 +83,7 @@ impl ChainProvider {
+                 Err(err) => (NodeLifecycleStateFile::default(), Some(err)),
+             };
+         Self {
+-            networks: default_networks(),
++            networks: with_second_sources(default_networks()),
+             protected_content_network_id: None,
+             client,
+             node_lifecycle_state_path,
 @@ -242,7 +242,15 @@ impl ChainProvider {
                  to,
                  value,
@@ -19,7 +57,15 @@ index 1edae0f1..fafbc50e 100644
              Request::BroadcastTransaction {
                  network,
                  signed_transaction,
-@@ -2627,6 +2635,7 @@ impl ChainProvider {
+@@ -310,6 +318,7 @@ impl ChainProvider {
+                         "protected-content sources require protected_content_network",
+                     );
+                 }
++                let networks = if networks.iter().any(|n| n.id.ends_with("-second")) { networks } else { with_second_sources(networks) };
+                 (Some(networks), None)
+             } else if let Some(network) = configured_protected_content_network {
+                 if next_runtime_issuer.is_none() {
+@@ -2627,6 +2636,7 @@ impl ChainProvider {
          to: &str,
          value: &str,
          data: Option<&str>,
@@ -27,7 +73,7 @@ index 1edae0f1..fafbc50e 100644
      ) -> Response {
          let network = match self.evm_network(network_id) {
              Ok(network) => network,
-@@ -2648,6 +2657,11 @@ impl ChainProvider {
+@@ -2648,6 +2658,11 @@ impl ChainProvider {
          if data.len() > 256 * 1024 {
              return Response::error("invalid_data", "transaction data is too large");
          }
@@ -39,7 +85,7 @@ index 1edae0f1..fafbc50e 100644
          let Some(chain_id) = network.chain_id else {
              return Response::error("invalid_network", "EVM network missing chain_id");
          };
-@@ -2666,16 +2680,19 @@ impl ChainProvider {
+@@ -2666,16 +2681,19 @@ impl ChainProvider {
              },
              Err(response) => return response,
          };
@@ -249,10 +295,20 @@ index f96bcf74..3b71342f 100755
  
  /// Reserved names for provider targets that only Runtime invocation can reach.
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-index 471b56d0..5ae476f4 100644
+index 471b56d0..4f0d54e8 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet.rs
-@@ -159,6 +159,188 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
+@@ -140,6 +140,9 @@ pub(in crate::api::gateway) struct BrowserWalletReadRequest {
+     pub(in crate::api::gateway) page_url: String,
+     #[serde(default)]
+     pub(in crate::api::gateway) origin: Option<String>,
++    /// "second": read from the chain's second source, when the host has one configured.
++    #[serde(default)]
++    pub(in crate::api::gateway) source: Option<String>,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -159,6 +162,188 @@ pub(in crate::api::gateway) struct BrowserWalletApprovalStatusQuery {
  
  const BROWSER_ACCOUNT_ACCESS_TTL_SECS: u64 = 12 * 60 * 60;
  
@@ -441,7 +497,7 @@ index 471b56d0..5ae476f4 100644
  fn validate_browser_wallet_page_origin(
      page_url: &str,
      origin: &str,
-@@ -223,10 +405,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
+@@ -223,10 +408,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_signature(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -454,7 +510,7 @@ index 471b56d0..5ae476f4 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -235,6 +417,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -235,6 +420,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
                  );
              }
          };
@@ -465,7 +521,7 @@ index 471b56d0..5ae476f4 100644
      let response =
          match create_browser_wallet_account_access_request(&state, &authority, input).await {
              Ok(payload) => Json(payload).into_response(),
-@@ -246,10 +432,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
+@@ -246,10 +435,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_accounts(
  pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -478,7 +534,7 @@ index 471b56d0..5ae476f4 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -258,6 +444,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -258,6 +447,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
                  );
              }
          };
@@ -489,7 +545,7 @@ index 471b56d0..5ae476f4 100644
      let context = authority.home_launch_context();
      let response = match create_browser_wallet_transaction_request(
          &state, &context, &authority, input,
-@@ -273,10 +463,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
+@@ -273,10 +466,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_request_transaction(
  pub(in crate::api::gateway) async fn browser_app_wallet_read(
      State(state): State<GatewayState>,
      headers: HeaderMap,
@@ -502,7 +558,7 @@ index 471b56d0..5ae476f4 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -285,6 +475,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
+@@ -285,6 +478,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_read(
                  );
              }
          };
@@ -513,7 +569,7 @@ index 471b56d0..5ae476f4 100644
      let context = authority.home_launch_context();
      let response = match browser_wallet_read(&state, &context, &authority, input).await {
          Ok(payload) => Json(payload).into_response(),
-@@ -299,7 +493,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
+@@ -299,7 +496,7 @@ pub(in crate::api::gateway) async fn browser_app_wallet_broadcast_transaction(
      Json(input): Json<BrowserWalletBroadcastRequest>,
  ) -> Response {
      let authority =
@@ -522,7 +578,7 @@ index 471b56d0..5ae476f4 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -330,10 +524,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -330,10 +527,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
      State(state): State<GatewayState>,
      headers: HeaderMap,
      Path(request_id): Path<String>,
@@ -535,7 +591,7 @@ index 471b56d0..5ae476f4 100644
              Ok(authority) => authority,
              Err(err) => {
                  return browser_wallet_cors_response(
-@@ -342,6 +536,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
+@@ -342,6 +539,10 @@ pub(in crate::api::gateway) async fn browser_app_wallet_approval_status(
                  );
              }
          };
@@ -546,7 +602,7 @@ index 471b56d0..5ae476f4 100644
      if !is_safe_runtime_id(&request_id) {
          return browser_wallet_cors_response(
              &headers,
-@@ -552,6 +750,19 @@ async fn create_browser_wallet_transaction_request(
+@@ -552,6 +753,19 @@ async fn create_browser_wallet_transaction_request(
              "transaction data is too large for Browser wallet approval".to_string(),
          ));
      }
@@ -566,7 +622,7 @@ index 471b56d0..5ae476f4 100644
      let Some(network) = browser_chain_namespace_network(&chain_namespace) else {
          return Err((
              StatusCode::BAD_REQUEST,
-@@ -577,6 +788,15 @@ async fn create_browser_wallet_transaction_request(
+@@ -577,6 +791,15 @@ async fn create_browser_wallet_transaction_request(
              "Browser transactions require an EVM wallet account".to_string(),
          ));
      }
@@ -582,7 +638,7 @@ index 471b56d0..5ae476f4 100644
      let stable_request = serde_json::json!({
          "method": method.clone(),
          "params": input.params.clone(),
-@@ -605,6 +825,7 @@ async fn create_browser_wallet_transaction_request(
+@@ -605,6 +828,7 @@ async fn create_browser_wallet_transaction_request(
              to: to.to_string(),
              value: value.to_string(),
              data: data.to_string(),
@@ -590,7 +646,7 @@ index 471b56d0..5ae476f4 100644
              approval_reason: format!("Browser page requests {method} on {network}"),
              metadata: serde_json::json!({
                  "method": method,
-@@ -787,7 +1008,13 @@ async fn create_browser_wallet_signature_request(
+@@ -787,7 +1011,13 @@ async fn create_browser_wallet_signature_request(
          (
              "browser_personal_sign",
              "browser_personal_sign",
@@ -605,7 +661,7 @@ index 471b56d0..5ae476f4 100644
              serde_json::json!([message, requested_address.clone()]),
              Some(message.to_string()),
              None,
-@@ -975,7 +1202,7 @@ fn bind_completed_browser_signature_caller(
+@@ -975,7 +1205,7 @@ fn bind_completed_browser_signature_caller(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -614,7 +670,7 @@ index 471b56d0..5ae476f4 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1036,7 +1263,7 @@ fn browser_account_access_request_payload<'a>(
+@@ -1036,7 +1266,7 @@ fn browser_account_access_request_payload<'a>(
          ("principal_id", context.principal_id()),
          ("session_id", context.session_id()),
          ("launch_id", context.launch_id()),
@@ -623,7 +679,7 @@ index 471b56d0..5ae476f4 100644
      ] {
          if request.get(field).and_then(|value| value.as_str()) != Some(expected) {
              return Err((
-@@ -1283,7 +1510,7 @@ async fn browser_wallet_approval_status(
+@@ -1283,7 +1513,7 @@ async fn browser_wallet_approval_status(
                      .get("requested_by_actor")
                      .or_else(|| request.get("capsule_id"))
                      .and_then(|value| value.as_str())
@@ -633,7 +689,7 @@ index 471b56d0..5ae476f4 100644
          .ok_or_else(|| {
              (
 diff --git a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
-index 54f148d8..47d1b993 100644
+index 54f148d8..904e504f 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_browser_wallet_reads.rs
 @@ -2,6 +2,15 @@
@@ -722,6 +778,26 @@ index 54f148d8..47d1b993 100644
      let internet = gateway_browser_internet::effect_for_authority(state, authority, false)
          .await
          .map_err(|_| {
+@@ -100,6 +172,19 @@ async fn browser_wallet_read_inner(
+             "Browser chain reads require a supported eip155 chain".to_string(),
+         ));
+     };
++    // A second, independent source of the same chain, when the host has one: an app checks
++    // what the first says against it before it reveals, refunds or ends a swap.
++    let second;
++    let network: &str = match input.source.as_deref() {
++        None | Some("first") => network,
++        Some("second") => {
++            second = format!("{network}-second");
++            &second
++        }
++        Some(_) => {
++            return Err((StatusCode::BAD_REQUEST, "source must be first or second".to_string()))
++        }
++    };
+     let accounts = system_wallet_accounts_summary(state, authority).await;
+     if !accounts
+         .accounts
 diff --git a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 index c6742ea3..a0b54368 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs

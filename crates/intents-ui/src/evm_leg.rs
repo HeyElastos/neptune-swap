@@ -20,6 +20,13 @@ use crate::runtime;
 /// The Wallet bridge's name for Base, the EVM chain elastOS Wallet pays on.
 pub const BASE: &str = "eip155:8453";
 
+/// The same chain read from the host's second source: every read function takes it in place
+/// of the namespace. Decisions that reveal, refund or end a swap check one source against the
+/// other. Never a namespace to send a transaction on.
+pub fn second(namespace: &str) -> String {
+    format!("{namespace}#second")
+}
+
 /// The bridge's chain namespace for `chain`, if Wallet can pay there.
 pub fn namespace(chain: Chain) -> Option<&'static str> {
     match chain {
@@ -190,7 +197,14 @@ pub async fn wait_approval(request_id: &str, token: &str) -> Result<Value, Strin
 /// A typed chain read through the bridge (the Runtime's chain provider answers it).
 pub async fn read(namespace: &str, method: &str, params: Value, token: &str) -> Result<Value, String> {
     let (page_url, origin) = runtime::page_and_origin();
-    let body = json!({ "method": method, "params": params, "chain_namespace": namespace, "page_url": page_url, "origin": origin });
+    let (namespace, second) = match namespace.split_once('#') {
+        Some((ns, "second")) => (ns, true),
+        _ => (namespace, false),
+    };
+    let mut body = json!({ "method": method, "params": params, "chain_namespace": namespace, "page_url": page_url, "origin": origin });
+    if second {
+        body["source"] = json!("second");
+    }
     let reply = runtime::gateway("POST", &format!("{BRIDGE}/read"), Some(&body), token).await.map_err(|e| format!("Chain read: {}", e.message))?;
     Ok(reply["result"].clone())
 }

@@ -210,8 +210,16 @@ fuzz test checks that only the exact secret opens a lock and only before its tim
 An independent audit of the Neptune lock script (including its SHA-256 in tasm), the contract,
 the timeout rules and the Runtime patch; the open items above closed; small amounts first.
 
-Open from the review of December 2026: a second source per EVM chain (from the host) that
-reads and claims are checked against; a party that composes a Neptune block can still make a
+**Two sources for Base.** The host reads Base from two endpoints when a second is configured
+(`BASE_SECOND_RPC_URL`), and the app starts no swap without one. Before revealing, the
+solver's lock and its block must agree on both, with depth the lesser of the two, and "too
+late" takes the later of their clocks; a claim either shows counts; a lock counts as never
+landed, absent or refunded only on both; a Base refund starts once either clock is past its
+refund time. Both sources are only as independent as the endpoints chosen. The solver reads
+its own node.
+
+Open from the review of December 2026: the signed claim sent through the second source as
+well; a party that composes a Neptune block can still make a
 lock unspendable (both parties know its opening); a user who receives NPT must have the app
 open within the claim window (a watchtower would remove that); coins at or below the
 lustration barrier are not yet lustrated; a per-message sender id on the carrier; the

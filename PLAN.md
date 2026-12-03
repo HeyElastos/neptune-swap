@@ -51,7 +51,7 @@ Neptune side.
 | `capsule/` | WASM, runtime sandbox | UI: create intent, compare quotes, follow the swap. Parses all inbound messages. |
 | `neptune` provider | native, behind `POST /api/provider/neptune/<op>` | Wallet, scanning, tx building, proving, HTLC scripts, off-chain notifications. Ops: `balance`, `new_receive`, `build_tx`, `prove`, `submit`, `htlc_lock`, `htlc_claim`, `htlc_refund`. |
 | Solver kit | native daemon with its own DID | Listens on the intent topic, quotes, runs both legs. We run the first solver ourselves (no liquidity otherwise). |
-| Chain providers | native, DID-addressed | BTC/ETH watching so a user can check the solver's lock before revealing the preimage. Today: Neptune reads come from this Home's own node, each bound to one tip and walked whole (a remote node starts no swap); EVM reads come from the host's one endpoint per chain. A second source per chain (and light clients) is the plan. |
+| Chain providers | native, DID-addressed | BTC/ETH watching so a user can check the solver's lock before revealing the preimage. Today: Neptune reads come from this Home's own node, each bound to one tip and walked whole (a remote node starts no swap); EVM reads come from the host's endpoints: Base from two when a second is configured, checked against each other before a reveal, a refund or an ending. Light clients are the plan. |
 
 ## Swap flow (NPT ↔ ELA/BTC/ETH/USDC)
 
