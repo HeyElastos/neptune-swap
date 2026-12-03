@@ -18,9 +18,10 @@ use super::*;
 const WATCHES_MAX: usize = 64;
 /// How long a claim is given to land before it is asked again.
 const CLAIM_AGAIN_MS: u64 = 20 * 60 * 1000;
-/// Blocks searched again below the last searched height on every tick: a reorganisation can
-/// move a `Claimed` log.
-const REORG_BLOCKS: u64 = 64;
+/// Blocks searched again below the last searched height on every tick (about 10 minutes of
+/// Base): a reorganisation can move a `Claimed` log, and a source's log index can lag its
+/// block number.
+const REORG_BLOCKS: u64 = 300;
 /// A lock whose secret never showed is dropped this long after its refund time (the giver has
 /// taken it back by then).
 const GIVE_UP_MS: u64 = 48 * 3600 * 1000;
@@ -94,7 +95,8 @@ fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64, pages: usi
             break;
         }
         let filter = json!({ "address": evm_htlc::hex(&HTLC_ADDRESS), "topics": [topic, evm_htlc::hex(id)], "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}") });
-        for log in base.call("eth_getLogs", json!([filter]))?.as_array().into_iter().flatten() {
+        let logs = base.call("eth_getLogs", json!([filter]))?;
+        for log in logs.as_array().context("the Base source gave no list of logs")? {
             let Some(address) = log["address"].as_str().and_then(evm_htlc::parse_address) else { continue };
             let topics: Vec<Word> = log["topics"].as_array().into_iter().flatten().filter_map(|t| t.as_str().and_then(parse_word)).collect();
             let Some(data) = log["data"].as_str().and_then(evm_htlc::parse_hex) else { continue };
@@ -194,6 +196,7 @@ impl Wallets {
         let from = w.searched_to.map_or(w.from_block, |to| to.saturating_sub(REORG_BLOCKS).max(w.from_block));
         let mut secret = None;
         let mut searched = None;
+        let mut failed = false;
         for base in bases {
             match secret_on(*base, &id, &hash_lock, from, PAGES_PER_TICK, deadline) {
                 // Only a source that was searched moves the mark (one the time ran out on before
@@ -203,11 +206,16 @@ impl Wallets {
                     secret = secret.or(found);
                 }
                 Ok((found, None)) => secret = secret.or(found),
-                Err(e) => w.line = format!("{e:#}"),
+                Err(e) => {
+                    failed = true;
+                    w.line = format!("{e:#}");
+                }
             }
         }
         let Some(secret) = secret else {
-            if let Some(latest) = searched {
+            // Moved on only when every source was read: one that failed is searched again
+            // from the same place.
+            if let (Some(latest), false) = (searched, failed) {
                 w.searched_to = Some(latest);
             }
             if now_ms > w.note.refund_after_ms + GIVE_UP_MS {

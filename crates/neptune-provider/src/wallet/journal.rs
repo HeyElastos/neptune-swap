@@ -113,7 +113,7 @@ impl Kind {
 }
 
 fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
-    const FIXED_ONCE_SET: [&str; 9] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index", "gives_npt", "main_net"];
+    const FIXED_ONCE_SET: [&str; 12] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index", "gives_npt", "main_net", "id", "secret", "solver"];
     // An app swap stays one the app can read (its fields of the kinds the app reads, its step
     // an app step); a solver deal names a solver step; neither becomes a found lock, nor a found
     // lock a swap (either would stop the app driving it, with no ending checked).
@@ -123,6 +123,17 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
             ensure!(v.map_or(!required, |v| kind.fits(v)), "a kept swap's {field} must stay of its kind");
         }
         ensure!(new["step"].as_str().is_some_and(|s| APP_STEPS.contains(&s)), "a kept swap's step must be an app step");
+        // A step of this swap's own side, and none from before what it committed to (its NPT
+        // lock asked for, or its Base lock sent).
+        let step = new["step"].as_str().unwrap_or_default();
+        let (other_side, before_lock): (&[&str], &[&str]) = if old["gives_npt"] == true {
+            (&["await_npt_lock", "check_npt_lock", "locking_evm", "await_secret", "claiming_npt", "refunding_evm"], &["asked", "quoted"])
+        } else {
+            (&["accepted", "locking_npt", "await_evm_lock", "check_evm_lock", "claiming", "refunding_npt"], &["asked", "quoted", "await_npt_lock", "check_npt_lock"])
+        };
+        ensure!(!other_side.contains(&step), "a kept swap's step must be one of its own side");
+        let committed = !old["asked_refund_ms"].is_null() || old["lock_broadcast"] == true;
+        ensure!(!committed || !before_lock.contains(&step), "a kept swap cannot go back past its lock");
     } else if !old["step"].is_null() {
         ensure!(new["step"].as_str().is_some_and(|s| SOLVER_STEPS.contains(&s)), "a kept deal's step must be a solver step");
     }
@@ -167,6 +178,34 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
 }
 
 impl Wallets {
+    /// The Base lock an app swap's frozen terms give (never an id the record names, which a
+    /// page could point elsewhere): giving NPT, the trader's lock for the user; getting NPT, the
+    /// user's lock for the trader. Its refund time follows from the NPT lock's (giving) or the
+    /// one fixed before the Base lock went out (getting).
+    fn planned_base_lock(old: &Value) -> Option<evm_htlc::Word> {
+        use intents_protocol::{asset_row, Accept, Decoded, Intent, Quote};
+        let intent: Decoded<Intent> = serde_json::from_value(old["intent"].clone()).ok()?;
+        let quote: Decoded<Quote> = serde_json::from_value(old["quote"].clone()).ok()?;
+        let accept: Decoded<Accept> = serde_json::from_value(old["accept"].clone()).ok()?;
+        let token = |asset: &intents_protocol::Asset| -> Option<[u8; 20]> {
+            let (_, token) = asset_row(asset.chain, &asset.symbol)?;
+            Some(match token {
+                Some(t) => evm_htlc::parse_address(t)?,
+                None => [0; 20],
+            })
+        };
+        let (i, q, a) = (&intent.body, &quote.body, &accept.body);
+        if old["gives_npt"] == true {
+            let refund = (old["asked_refund_ms"].as_u64()? / 1000).checked_sub(i.other_chain().gap_secs())?;
+            let hash = evm_htlc::parse_word(a.hash_lock.as_deref()?)?;
+            Some(evm_htlc::lock_id(&evm_htlc::parse_address(&q.refund_key)?, &evm_htlc::parse_address(&a.claim_key)?, &token(&i.want)?, q.want_amount.units(), &hash, refund))
+        } else {
+            let hash = evm_htlc::parse_word(q.hash_lock.as_deref()?)?;
+            let account = evm_htlc::parse_address(old["account"].as_str()?)?;
+            Some(evm_htlc::lock_id(&account, &evm_htlc::parse_address(&q.claim_key)?, &token(&i.give)?, i.give_amount.units(), &hash, old["evm_refund_after"].as_u64()?))
+        }
+    }
+
     /// Whether a found lock's NPT (`recovered.lock`) is settled: its spend three blocks deep.
     pub(crate) fn found_lock_settled(&self, network_id: &str, recovered: &Value, node: &dyn super::Node) -> Result<bool> {
         let lock = &recovered["lock"];
@@ -198,18 +237,19 @@ impl Wallets {
             let call = json!([{ "to": evm_htlc::hex(&evm_htlc::HTLC_ADDRESS), "data": evm_htlc::hex(&data) }, "latest"]);
             base.call("eth_call", call).ok()?.as_str().and_then(evm_htlc::parse_hex)
         };
-        let evm_id = old["evm_id"].as_str().and_then(evm_htlc::parse_word);
+        let evm_id = Self::planned_base_lock(old);
         if old["gives_npt"] == true {
             let Some(swap_id) = old["swap_id"].as_str() else { return Ok(Some(false)) };
             let Some((never_sent, inputs)) = self.lock_record(network_id, swap_id)? else { return Ok(Some(false)) };
             if never_sent {
                 return Ok(Some(false));
             }
-            if settled(&self.htlc_spent(network_id, Some(swap_id), None, 0, node)?) {
+            let own = self.htlc_spent(network_id, Some(swap_id), None, 0, node)?;
+            if settled(&own) {
                 return Ok(Some(true));
             }
             // The user claimed the trader's Base lock: its `Claimed` log shows on a source.
-            if let (Some(id), Some(_)) = (evm_id, old["claim_hash"].as_str()) {
+            if let Some(id) = evm_id {
                 let topic = evm_htlc::hex(&evm_htlc::keccak(b"Claimed(bytes32,bytes32)"));
                 let from = old["evm_from_block"].as_u64().unwrap_or(0);
                 let claimed = bases.iter().any(|base| {
@@ -224,6 +264,11 @@ impl Wallets {
                 if claimed {
                     return Ok(Some(true));
                 }
+            }
+            // An input spent back counts only for a lock that is not on chain (a landed lock
+            // spends its inputs itself).
+            if own["found"] != false {
+                return Ok(None);
             }
             let tip = super::view::tip_now(node)?;
             let wallet = self.load(network_id, network)?;
@@ -309,6 +354,15 @@ mod tests {
         assert!(with("accepted_at", Value::Null).is_err(), "a field the app needs");
         assert!(with("watched", json!(1)).is_err(), "a defaulted field of another kind");
         assert!(with("recovered", json!({ "lock": {}, "done": true })).is_err(), "a swap grafted into a found lock");
+        assert!(with("step", json!("await_secret")).is_err(), "a step of the other side");
+        assert!(with("id", json!("bb")).is_err(), "its key moved");
+        let mut asked = old.clone();
+        asked["asked_refund_ms"] = json!(5);
+        let mut back = asked.clone();
+        back["step"] = json!("quoted");
+        assert!(keeps_commitments(&asked, &back).is_err(), "back past its lock");
+        back["step"] = json!("accepted");
+        assert!(keeps_commitments(&asked, &back).is_ok(), "the lock asked again from accepted");
         assert!(with("lock_absent", json!(true)).is_err(), "absent only as the swap ends");
         let mut ending = old.clone();
         (ending["step"], ending["lock_absent"]) = (json!("failed"), json!(true));
@@ -355,7 +409,24 @@ mod tests {
             note.htlc().unwrap().program().hash(),
             light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount::coins(5),
         );
-        let sent = json!({ "gives_npt": false, "lock_broadcast": true, "note": note, "from_height": 1, "evm_id": evm_htlc::hex(&[7; 32]), "evm_refund_after": 1_000 });
+        // The user's Base lock as the swap's frozen terms give it (a made-up evm_id is ignored).
+        use intents_protocol::{Accept, Amount, Asset, Chain, Decoded, DidKey, Intent, Quote};
+        let signer = DidKey::new(ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key());
+        let eth = Asset { chain: Chain::Base, symbol: "ETH".into() };
+        let intent = Intent { v: 4, id: "11".repeat(16), give: eth, give_amount: Amount::new(5), want: Asset::npt(), min_want_amount: Amount::new(1), expires_at: 9 };
+        let quote = Quote {
+            v: 4, intent: "22".repeat(32), want_amount: Amount::new(1), other_lock_secs: 7_200, neptune_lock_secs: 30_000,
+            hash_lock: Some("33".repeat(32)), claim_key: "44".repeat(20), refund_key: "55".repeat(40), expires_at: 9, note_key: None, note_index: None, premium: Amount::new(0),
+        };
+        let accept = Accept { v: 4, quote: "66".repeat(32), hash_lock: None, claim_key: "77".repeat(40), refund_key: "88".repeat(20), note_key: Some("99".repeat(32)) };
+        let decoded = |body: Value| json!({ "body": body, "signer": signer.to_string(), "digest": "aa".repeat(32) });
+        let sent = json!({
+            "gives_npt": false, "lock_broadcast": true, "note": note, "from_height": 1, "evm_id": evm_htlc::hex(&[7; 32]), "evm_refund_after": 1_000,
+            "account": "88".repeat(20), "intent": decoded(json!(intent)), "quote": decoded(json!(quote)), "accept": decoded(json!(accept)),
+        });
+        let _ = Decoded::<Intent> { body: intent, signer, digest: String::new() };
+        let planned = evm_htlc::lock_id(&[0x88; 20], &[0x44; 20], &[0; 20], 5, &[0x33; 32], 1_000);
+        assert_eq!(Wallets::planned_base_lock(&sent), Some(planned), "from the frozen terms, not the record's evm_id");
         let open = Base1 { sender: 5, spent: false, now: 2_000 };
         let spent = Base1 { sender: 5, spent: true, now: 500 };
         let absent_early = Base1 { sender: 0, spent: false, now: 999 };

@@ -307,9 +307,11 @@ async fn restore_if_needed(weak: &Weak<AppWindow>, state: &Shared, network: &str
         }
     };
     let found = recover::from_restore(&reply);
+    // A lock found again that the journal keeps already (finished or not) keeps its record.
+    let kept = runtime::provider("swap_list", &json!({ "network": network }), token).await.map(|l| l["swaps"].clone()).unwrap_or_default();
     // Kept in the journal, asked again a few times: once the swap file exists, a found lock
     // that was never kept is not found again.
-    for r in &found {
+    for r in found.iter().filter(|r| kept.get(&r.id).is_none()) {
         for attempt in 0.. {
             match runtime::provider("swap_save", &json!({ "network": network, "id": r.id, "record": { "recovered": r } }), token).await {
                 Ok(_) => break,
@@ -323,7 +325,8 @@ async fn restore_if_needed(weak: &Weak<AppWindow>, state: &Shared, network: &str
     }
     show(if found.is_empty() { String::new() } else { format!("{} swap(s) of this wallet found on the chain; finishing them.", found.len()) });
     let mut s = state.borrow_mut();
-    for r in found {
+    // One the journal keeps already is driven (or not, once finished) from that record.
+    for r in found.into_iter().filter(|r| kept.get(&r.id).is_none()) {
         if !s.recovered.iter().any(|k| k.id == r.id) {
             s.recovered.push(r);
         }
