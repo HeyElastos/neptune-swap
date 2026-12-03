@@ -85,10 +85,10 @@ The review of commit `a908f00` (62 findings, NS-a908f0-NN) is fixed in the code,
 where a fix needs something outside this repository:
 - 25: a party that composes a Neptune block can freeze a lock; only a detector is in place
   (htlc_check needs a verifying membership proof). A real fix needs a change in Neptune.
-- 09: a user who receives NPT must have the app open in the claim window; the structural fix
-  is a Home-side watcher that reads Base, a new component.
-- 16: the lockfile's RustSec advisories need a dependency update (downloads).
-- The signed claim is not yet sent through the second Base source as well (host work).
+- 09: closed for a closed page (the provider's lock watch claims while the Home runs); a
+  machine that is asleep still claims nothing (that needs a watchtower elsewhere).
+- 16: the lockfile's RustSec advisories need a dependency update (downloads), with the
+  owner's go-ahead (docs/supply-chain.md).
 
 An independent review of all those fixes (2026-12-03) found 36 more issues (one lock per
 swap, coins held while a transaction is out, restore checks, claims that replace stuck ones,
