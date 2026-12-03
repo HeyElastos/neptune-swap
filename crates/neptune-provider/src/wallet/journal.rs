@@ -62,8 +62,25 @@ impl Wallets {
 /// A record may move on, never back past what its swap committed to: the terms and keys it was
 /// made with, a lock asked for or sent, a secret revealed. A page holding the launch token
 /// cannot make the app forget a swap that may hold funds.
+/// The steps an app swap or a solver deal can be in: a record names one of them, or none.
+const STEPS: [&str; 22] = [
+    "asked", "quoted", "accepted", "locking_npt", "await_evm_lock", "check_evm_lock", "claiming", "await_npt_lock", "check_npt_lock",
+    "locking_evm", "await_secret", "claiming_npt", "refunding_npt", "refunding_evm", "await_npt", "await_claim", "await_evm", "claim_evm",
+    "settling", "done", "failed", "",
+];
+
 fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
-    const FIXED_ONCE_SET: [&str; 7] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index"];
+    const FIXED_ONCE_SET: [&str; 9] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index", "gives_npt", "main_net"];
+    // A step is one the app or the solver knows, and a record that had one keeps one: a record
+    // the app cannot read would be one it stops driving.
+    if !old["step"].is_null() || !new["step"].is_null() {
+        let step = new["step"].as_str().unwrap_or("");
+        ensure!(!step.is_empty() && STEPS.contains(&step), "a kept swap's step must be a known one");
+    }
+    // "Its lock was not found" only as the swap ends, where the ending is checked.
+    if old["lock_absent"] != true && new["lock_absent"] == true {
+        ensure!(matches!(new["step"].as_str(), Some("done" | "failed")), "a swap's lock is marked absent only as it ends");
+    }
     for field in FIXED_ONCE_SET {
         if !old[field].is_null() {
             ensure!(new[field] == old[field], "a kept swap's {field} cannot change");
@@ -93,6 +110,7 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
     }
     if !old["recovered"].is_null() {
         ensure!(new["recovered"]["lock"] == old["recovered"]["lock"], "a found lock cannot change");
+        ensure!(old["recovered"]["done"] != true || new["recovered"]["done"] == true, "a found lock's ending cannot be undone");
     }
     Ok(())
 }
@@ -104,6 +122,20 @@ impl Wallets {
     /// three blocks deep, or one of its inputs is spent back that deep. Getting NPT: no Base lock
     /// of the user's went out (or none was found), or its NPT claim is three deep, or its Base
     /// lock is spent (refunded, or claimed by the trader) on a Base source.
+    /// Whether a found lock's NPT (`recovered.lock`) is settled: its spend three blocks deep.
+    pub(crate) fn found_lock_settled(&self, network_id: &str, recovered: &Value, node: &dyn super::Node) -> Result<bool> {
+        let lock = &recovered["lock"];
+        let spent = match lock["kind"].as_str() {
+            Some("own") => self.htlc_spent(network_id, Some(lock["swap_id"].as_str().unwrap_or_default()), None, 0, node)?,
+            Some("received") => {
+                let note: light_core::swap::HtlcNote = serde_json::from_value(lock["note"].clone())?;
+                self.htlc_spent(network_id, None, Some(note), lock["from_height"].as_u64().unwrap_or(0), node)?
+            }
+            _ => return Ok(false),
+        };
+        Ok(spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH)
+    }
+
     pub(crate) fn ending_settled(&self, network_id: &str, network: super::Network, old: &Value, node: &dyn super::Node, bases: &[&dyn super::Base]) -> Result<bool> {
         let settled = |spent: &Value| spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH;
         if old["gives_npt"] == true {
@@ -175,6 +207,29 @@ mod tests {
             ret[5 * 32 + 31] = 1;
             Ok(json!(evm_htlc::hex(&ret)))
         }
+    }
+
+    #[test]
+    fn a_kept_swap_cannot_be_made_unreadable_or_moved_around_its_ending_check() {
+        let old = json!({ "step": "refunding_npt", "gives_npt": true, "swap_id": "aa", "main_net": false });
+        let with = |field: &str, value: Value| {
+            let mut new = old.clone();
+            new[field] = value;
+            keeps_commitments(&old, &new)
+        };
+        assert!(with("step", json!("claiming")).is_ok());
+        assert!(with("step", json!("bogus")).is_err(), "a step the app could not read");
+        assert!(with("step", Value::Null).is_err(), "a step dropped");
+        assert!(with("gives_npt", json!(false)).is_err(), "the side flipped");
+        assert!(with("main_net", json!(true)).is_err());
+        assert!(with("lock_absent", json!(true)).is_err(), "absent only as the swap ends");
+        let mut ending = old.clone();
+        (ending["step"], ending["lock_absent"]) = (json!("failed"), json!(true));
+        assert!(keeps_commitments(&old, &ending).is_ok(), "as it ends (where the ending is checked)");
+        let found = json!({ "recovered": { "lock": { "kind": "own", "swap_id": "aa" }, "done": true } });
+        let mut undone = found.clone();
+        undone["recovered"]["done"] = json!(false);
+        assert!(keeps_commitments(&found, &undone).is_err());
     }
 
     #[test]

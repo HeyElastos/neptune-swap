@@ -842,6 +842,13 @@ pub(crate) fn verify_at_tip(wallet: &mut LightWallet, node: &dyn Node) -> Result
 /// Longer than any proof takes (real proving runs about half a minute per input).
 const JOB_LIMIT_MS: u64 = 60 * 60 * 1000;
 
+impl Wallets {
+    /// The node's tip height now.
+    pub(crate) fn tip_height(&self, node: &dyn Node) -> Result<u64> {
+        Ok(view::tip_now(node)?.height)
+    }
+}
+
 /// The block a node serves at `height` (an error if it serves none: behind, or lying).
 pub(crate) fn block_at(node: &dyn Node, height: u64) -> Result<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock> {
     let served = blocks(node, height, height)?;
@@ -1202,9 +1209,9 @@ mod tests {
         let wallets = Wallets::new(Some(root.clone()));
         let id = "00112233445566778899aabbccddeeff";
         wallets.swap_save("neptune-main", id, serde_json::json!({"step": "quoted"})).unwrap();
-        wallets.swap_save("neptune-main", id, serde_json::json!({"step": "locked"})).unwrap();
+        wallets.swap_save("neptune-main", id, serde_json::json!({"step": "locking_npt"})).unwrap();
         let list = wallets.swap_list("neptune-main").unwrap();
-        assert_eq!(list["swaps"][id]["step"], "locked");
+        assert_eq!(list["swaps"][id]["step"], "locking_npt");
         assert_eq!(list["swaps"].as_object().unwrap().len(), 1);
         let mode = fs::metadata(root.join("neptune-main/journal.json")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

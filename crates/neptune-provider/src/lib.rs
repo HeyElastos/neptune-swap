@@ -449,11 +449,19 @@ impl Provider {
                 // a page holding the launch token cannot make the app stop driving it.
                 let ends = matches!(record["step"].as_str(), Some("done" | "failed"));
                 let old = w.wallets.swap_record(&n.id, &id)?;
+                // A found lock marked done: only once its NPT is settled.
+                if let Some(old) = old.as_ref().filter(|o| !o["recovered"].is_null() && o["recovered"]["done"] != true && record["recovered"]["done"] == true) {
+                    anyhow::ensure!(
+                        w.wallets.found_lock_settled(&n.id, &old["recovered"], &HttpNode(n.rpc.clone()))? && second_agrees(n, w.wallets.tip_height(&HttpNode(n.rpc.clone()))?),
+                        "this found lock's NPT is not settled on chain yet; it cannot be marked done"
+                    );
+                }
                 if let Some(old) = old.filter(|o| ends && o["gives_npt"].is_boolean() && !matches!(o["step"].as_str(), Some("done" | "failed"))) {
                     let sources: Vec<wallet::HttpBase> = w.base_rpc.iter().map(|u| wallet::HttpBase(u.clone())).collect();
                     let bases: Vec<&dyn wallet::Base> = sources.iter().map(|b| b as &dyn wallet::Base).collect();
                     anyhow::ensure!(
-                        w.wallets.ending_settled(&n.id, n.chain, &old, &HttpNode(n.rpc.clone()), &bases)?,
+                        w.wallets.ending_settled(&n.id, n.chain, &old, &HttpNode(n.rpc.clone()), &bases)?
+                            && second_agrees(n, w.wallets.tip_height(&HttpNode(n.rpc.clone()))?),
                         "this swap's money is not settled on chain yet; it cannot be marked finished"
                     );
                 }
