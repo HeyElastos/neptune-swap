@@ -33,6 +33,10 @@ pub struct Recovered {
     /// Whether that Base lock is settled: claimed by the trader or taken back.
     #[serde(default)]
     pub evm_settled: bool,
+    /// Whether that Base lock was searched for, from before the NPT lock's time, with a
+    /// Wallet account connected.
+    #[serde(default)]
+    pub evm_searched: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,7 +50,7 @@ pub enum Lock {
 
 /// The swaps a finished `htlc_restore` reply names.
 pub fn from_restore(reply: &Value) -> Vec<Recovered> {
-    let new = |id: String, lock: Lock| Recovered { id, lock, line: "Found on the chain; finishing it.".into(), done: false, job: None, asked_at: None, evm_lock: None, evm_settled: false };
+    let new = |id: String, lock: Lock| Recovered { id, lock, line: "Found on the chain; finishing it.".into(), done: false, job: None, asked_at: None, evm_lock: None, evm_settled: false, evm_searched: false };
     let own = reply["own"].as_array().into_iter().flatten().filter_map(|o| {
         let swap_id = o["swap_id"].as_str()?.to_string();
         let lock = Lock::Own {
@@ -117,7 +121,8 @@ impl Recovered {
             Lock::Own { .. } if due => Next::Ask,
             Lock::Own { .. } => Next::Wait("Taking this NPT back; waiting for the chain.".into()),
             Lock::Received { .. } if !secret_known => Next::Wait("Waiting for the trader's claim on Base, which gives the secret.".into()),
-            Lock::Received { .. } if now.saturating_mul(1000) >= open_after => Next::Wait("Too late to claim; the trader can take this NPT back.".into()),
+            // The claim stays open past the refund time (it races the trader's refund then):
+            // still tried.
             Lock::Received { .. } if due => Next::Ask,
             Lock::Received { .. } => Next::Wait("Claiming this NPT; waiting for the chain.".into()),
         }
@@ -131,9 +136,10 @@ impl Recovered {
         }
     }
 
-    /// Whether everything of this swap is settled.
+    /// Whether everything of this swap is settled: for a lock this wallet received, also its
+    /// own Base lock, settled or searched for with a Wallet account and not found.
     fn settled(&self, npt_done: bool) -> bool {
-        npt_done && (matches!(self.lock, Lock::Own { .. }) || self.evm_lock.is_none() || self.evm_settled)
+        npt_done && (matches!(self.lock, Lock::Own { .. }) || self.evm_settled || (self.evm_lock.is_none() && self.evm_searched))
     }
 }
 
@@ -157,13 +163,18 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
     }
     let hash_lock = r.hash_lock().ok_or("no hash lock")?;
     let base = evm_leg::BASE;
-    let from_block = evm_leg::latest_block(base, token).await.map(|h| h.saturating_sub(evm_htlc::LOG_PAGE * 45)).unwrap_or(1);
+    // From before the swap began: the NPT lock refunds at most the longest lock after it was
+    // made, and Base makes a block about every two seconds (a day more, to be sure).
+    let began = (r.refund_after_ms() / 1000).saturating_sub(intents_protocol::MAX_LOCK_SECS + 86_400);
+    let back = chain_now.unwrap_or(runtime::now_secs()).saturating_sub(began) / 2;
+    let from_block = evm_leg::latest_block(base, token).await.map(|h| h.saturating_sub(back).max(1)).unwrap_or(1);
 
     // This wallet's own Base lock under the same hash lock (it received NPT): claimed by the
     // trader, or taken back from its refund time.
     if let (Lock::Received { .. }, Some(account)) = (&r.lock, account) {
         if r.evm_lock.is_none() {
             r.evm_lock = evm_leg::lock_by_hash(base, &account.address, &hash_lock, from_block, token).await?.map(|(id, at)| (evm_htlc::hex(&id), at));
+            r.evm_searched = true;
         }
         if let (Some((id, refund_after)), false) = (r.evm_lock.clone(), r.evm_settled) {
             let id = parse_word(&id).ok_or("bad lock id")?;
@@ -247,9 +258,11 @@ mod tests {
 
         assert!(matches!(received.npt_next(&unspent, 100, false), Next::Wait(line) if line.contains("secret")));
         assert_eq!(received.npt_next(&unspent, 100, true), Next::Ask);
-        assert!(matches!(received.npt_next(&unspent, 9_000, true), Next::Wait(line) if line.contains("Too late")));
-        // Done only once its own Base lock is settled too.
-        let with_lock = Recovered { evm_lock: Some(("0x01".into(), 1)), ..received.clone() };
+        assert_eq!(received.npt_next(&unspent, 9_000, true), Next::Ask, "past the refund time the claim is still tried");
+        // Done only once its own Base lock is settled too, or was searched for and not found.
+        assert!(!received.settled(true), "never searched (no Wallet account yet)");
+        assert!(Recovered { evm_searched: true, ..received.clone() }.settled(true));
+        let with_lock = Recovered { evm_lock: Some(("0x01".into(), 1)), evm_searched: true, ..received.clone() };
         assert!(!with_lock.settled(true));
         assert!(Recovered { evm_settled: true, ..with_lock }.settled(true));
     }

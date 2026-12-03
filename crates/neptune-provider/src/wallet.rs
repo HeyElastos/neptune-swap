@@ -1157,6 +1157,19 @@ mod tests {
             back[field] = value;
             assert!(wallets.swap_save("neptune-main", id, back).is_err(), "{field}");
         }
+        // A claim asked for and declined (never broadcast) may be undone; the lock of a sent
+        // Base lock, or of an NPT lock asked for, may not change.
+        let other = "00112233445566778899aabbccddeef0";
+        let asked = serde_json::json!({ "step": "claiming", "claim_sent": true, "asked_refund_ms": 5, "note": {"a": 1}, "lock_broadcast": true, "evm_id": "0x01", "evm_refund_after": 9, "neptune_refund_ms": 7 });
+        wallets.swap_save("neptune-main", other, asked.clone()).unwrap();
+        let mut declined = asked.clone();
+        declined["claim_sent"] = false.into();
+        wallets.swap_save("neptune-main", other, declined.clone()).unwrap();
+        for (field, value) in [("asked_refund_ms", serde_json::json!(6)), ("note", serde_json::json!({"a": 2})), ("evm_id", "0x02".into()), ("evm_refund_after", 10.into()), ("neptune_refund_ms", 8.into())] {
+            let mut moved = declined.clone();
+            moved[field] = value;
+            assert!(wallets.swap_save("neptune-main", other, moved).is_err(), "{field}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -64,8 +64,22 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
             ensure!(new[field] == old[field], "a kept swap's {field} cannot change");
         }
     }
-    for flag in ["claim_sent", "lock_broadcast", "lock_absent"] {
+    for flag in ["lock_broadcast", "lock_absent"] {
         ensure!(old[flag] != true || new[flag] == true, "a kept swap's {flag} cannot be undone");
+    }
+    // A claim asked for may be undone only while it was never broadcast (declined in Wallet).
+    ensure!(old["claim_sent"] != true || new["claim_sent"] == true || old["claim_hash"].is_null(), "a kept swap's claim_sent cannot be undone");
+    // The refund time of an NPT lock asked for, and the lock it gave.
+    if !old["asked_refund_ms"].is_null() {
+        for field in ["asked_refund_ms", "note"].into_iter().filter(|f| !old[*f].is_null()) {
+            ensure!(new[field] == old[field], "a kept swap's {field} cannot change");
+        }
+    }
+    // A Base lock sent: the lock and what it rests on stay.
+    if old["lock_broadcast"] == true {
+        for field in ["evm_id", "evm_refund_after", "note", "neptune_refund_ms"].into_iter().filter(|f| !old[*f].is_null()) {
+            ensure!(new[field] == old[field], "a kept swap's {field} cannot change once its Base lock was sent");
+        }
     }
     if !old["claim_hash"].is_null() {
         ensure!(!new["claim_hash"].is_null(), "a kept swap's claim cannot be forgotten");

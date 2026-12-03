@@ -143,6 +143,9 @@ pub struct Swap {
     /// never searched for below it (less the depth wanted).
     #[serde(default)]
     pub height_at_accept: Option<u64>,
+    /// Gets NPT: the secret, once the trader's claim on Base showed it.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// What to do with an accepted swap whose quote expired before its NPT lock was confirmed.
@@ -150,7 +153,6 @@ pub struct Swap {
 pub enum Expired {
     Wait,
     Fail,
-    GoOn,
     Refund,
 }
 
@@ -207,6 +209,7 @@ impl Swap {
             last_sent: None,
             lock_broadcast: false,
             asked_refund_ms: None,
+            secret: None,
             height_at_accept: None,
         };
         Ok((swap, sealed))
@@ -354,7 +357,9 @@ impl Swap {
             "amount": npt_text,
             "fee": NPT_FEE,
             "claim_lock": quote.body.claim_key,
-            "refund_after_ms": (now + quote.body.neptune_lock_secs) * 1000,
+            // Fixed by the first request: a request asked again is the same, so one approval
+            // covers it and the provider answers it with the same lock.
+            "refund_after_ms": self.asked_refund_ms.unwrap_or((now + quote.body.neptune_lock_secs) * 1000),
             "swap_id": self.swap_id,
             // The lock carries its note sealed to the trader's note key.
             "note_key": quote.body.note_key,
@@ -368,17 +373,18 @@ impl Swap {
         self.quote().is_ok_and(|q| now > q.body.expires_at)
     }
 
-    /// A lock request about to go out before the quote's expiry: its refund time is kept.
+    /// A lock request about to go out before the quote's expiry: the first one's refund time
+    /// is kept, and every later request asks the same.
     pub fn lock_asked(&mut self, request: &Value) {
         if let Some(ms) = request["refund_after_ms"].as_u64() {
-            self.asked_refund_ms = Some(self.asked_refund_ms.map_or(ms, |m| m.max(ms)));
+            self.asked_refund_ms.get_or_insert(ms);
         }
     }
 
     /// After the quote expired, what the provider's `htlc_status` for this swap says to do:
     /// no answer → wait; exactly `locked: false` → nothing was locked, the swap fails; a lock
-    /// reported → ask for it again (the provider returns the same one), or, past the kept
-    /// refund time with its note never back, refund it by its id.
+    /// reported → never asked for again (the trader no longer takes it): waited for, and from
+    /// the kept refund time refunded by its id (or given up, if it never landed).
     pub fn accepted_after_expiry(&mut self, status: Option<&Value>, now: u64) -> Expired {
         let Some(status) = status else {
             self.line = "Asking your Neptune wallet whether your NPT was locked…".into();
@@ -395,7 +401,10 @@ impl Swap {
                 self.line = "Your NPT lock went out after all; taking it back.".into();
                 Expired::Refund
             }
-            _ => Expired::GoOn,
+            _ => {
+                self.line = "Your NPT lock may have gone out after the quote expired; it is taken back at its refund time.".into();
+                Expired::Wait
+            }
         }
     }
 
@@ -491,7 +500,8 @@ impl Swap {
     /// Broadcast already (the secret is out): asked again only while it can still land, the
     /// lock unspent and Base's clock before its refund time; never after.
     pub fn ready_to_reveal(&mut self, view: &LockView, chain_now: u64, local_now: u64) -> Result<(), String> {
-        if self.claim_hash.is_some() {
+        // Asked for before (it may be out, even with its hash lost): only "can it still land".
+        if self.claim_sent {
             return Self::may_claim_again(view, chain_now);
         }
         let neptune_refund = self.neptune_refund_ms.ok_or("no NPT lock")? / 1000;
@@ -518,11 +528,20 @@ impl Swap {
 
     /// Whether a claim may go out now, judged again by Base's clock after the approval: the
     /// first only with time to claim safely, a repeat only before the refund time.
-    pub fn still_safe_to_send(&self, chain_now: u64, local_now: u64) -> bool {
+    pub fn still_safe_to_send(&self, first: bool, chain_now: u64, local_now: u64) -> bool {
         let Some(refund_after) = self.evm_refund_after else { return false };
-        match self.claim_hash {
-            Some(_) => chain_now < refund_after,
-            None => may_reveal(self.other(), refund_after, intents_protocol::reveal_clock(chain_now, local_now)),
+        if first {
+            may_reveal(self.other(), refund_after, intents_protocol::reveal_clock(chain_now, local_now))
+        } else {
+            chain_now < refund_after
+        }
+    }
+
+    /// The first claim was declined or failed before anything was sent: the secret is still
+    /// private.
+    pub fn claim_not_sent(&mut self) {
+        if self.claim_hash.is_none() {
+            self.claim_sent = false;
         }
     }
 
@@ -688,7 +707,9 @@ impl Swap {
     /// waits for the other side's answer to it.
     pub fn resend_due(&mut self, now: u64, every: u64) -> Option<Vec<u8>> {
         use base64::Engine as _;
-        let waiting = matches!(self.step, Step::Asked | Step::AwaitEvmLock | Step::AwaitNptLock | Step::AwaitSecret);
+        // The accept too, while the NPT lock is made: the trader takes no lock notice for a
+        // deal whose accept it never got.
+        let waiting = matches!(self.step, Step::Asked | Step::Accepted | Step::LockingNpt | Step::AwaitEvmLock | Step::AwaitNptLock | Step::AwaitSecret);
         let (text, at) = self.last_sent.clone()?;
         if !waiting || now < at + every {
             return None;
@@ -730,6 +751,8 @@ impl Swap {
             return Err("that secret does not open this swap".into());
         }
         self.step = Step::ClaimingNpt;
+        // Kept: a claim asked again never depends on reading it from Base again.
+        self.secret = Some(hex(secret));
         self.line = "The trader claimed on Base. Claiming your NPT (proving takes a few minutes)…".into();
         Ok(json!({
             "note": self.note.clone().ok_or("no lock note")?,
@@ -793,7 +816,7 @@ impl Swap {
         match self.step {
             // Not broadcast, and too late to reveal safely after an approval: back to waiting
             // for the NPT refund.
-            Step::Claiming if self.claim_hash.is_none() && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late.saturating_add(APPROVAL_SECS))) => {
+            Step::Claiming if !self.claim_sent && self.evm_refund_after.is_some_and(|at| !may_reveal(self.other(), at, late.saturating_add(APPROVAL_SECS))) => {
                 self.step = Step::CheckEvmLock;
                 self.line = "Too late to claim on Base safely. Your NPT comes back after its timeout.".into();
             }
@@ -914,9 +937,9 @@ mod tests {
         swap.tick(expired);
         swap.tick(expired + 10 * H);
         assert_eq!(swap.step, Step::Accepted, "the provider may have locked: the clock alone decides nothing");
-        // No answer: wait. A lock reported: ask for it again. Nothing locked: fail.
+        // No answer: wait. A lock reported: wait for its refund time. Nothing locked: fail.
         assert_eq!(swap.accepted_after_expiry(None, expired), Expired::Wait);
-        assert_eq!(swap.accepted_after_expiry(Some(&json!({"found": false, "tip": 9})), expired), Expired::GoOn);
+        assert_eq!(swap.accepted_after_expiry(Some(&json!({"found": false, "tip": 9})), expired), Expired::Wait);
         let mut none = accepted_giver();
         assert_eq!(none.accepted_after_expiry(Some(&json!({"locked": false})), expired), Expired::Fail);
         assert!(!none.open_ended() && none.line.contains("Nothing was locked"));
@@ -927,10 +950,11 @@ mod tests {
         let mut swap = accepted_giver();
         swap.lock_asked(&swap.npt_lock_request("10", NOW).unwrap());
         swap.lock_asked(&swap.npt_lock_request("10", NOW + 60).unwrap());
-        let kept = (NOW + 60 + 7 * H) * 1000;
-        assert_eq!(swap.asked_refund_ms, Some(kept), "the latest refund time asked");
+        let kept = (NOW + 7 * H) * 1000;
+        assert_eq!(swap.asked_refund_ms, Some(kept), "the first refund time asked");
+        assert_eq!(swap.npt_lock_request("10", NOW + 600).unwrap()["refund_after_ms"], kept, "asked again, the same");
         let reported = json!({"found": true, "height": 5});
-        assert_eq!(swap.accepted_after_expiry(Some(&reported), kept / 1000 - 1), Expired::GoOn);
+        assert_eq!(swap.accepted_after_expiry(Some(&reported), kept / 1000 - 1), Expired::Wait);
         assert_eq!(swap.accepted_after_expiry(Some(&reported), kept / 1000), Expired::Refund);
         assert_eq!((swap.step, swap.neptune_refund_ms), (Step::RefundingNpt, Some(kept)));
     }
@@ -1001,21 +1025,30 @@ mod tests {
         swap.ready_to_reveal(&view, edge, edge).unwrap();
         assert!(swap.claim_sent && swap.claim_hash.is_none());
         // Approved: sent first only while the margin is whole, by Base's clock read again.
-        assert!(swap.still_safe_to_send(edge + APPROVAL_SECS, 0));
-        assert!(!swap.still_safe_to_send(edge + APPROVAL_SECS + 1, 0));
-        assert!(!swap.still_safe_to_send(0, edge + APPROVAL_SECS + 1));
-        // Asked but not broadcast: checked again before the next request.
+        assert!(swap.still_safe_to_send(true, edge + APPROVAL_SECS, 0));
+        assert!(!swap.still_safe_to_send(true, edge + APPROVAL_SECS + 1, 0));
+        assert!(!swap.still_safe_to_send(true, 0, edge + APPROVAL_SECS + 1));
+        // Asked, and the page closed before an answer: it may be out, so the swap keeps
+        // claiming (never back to waiting), even past the margin.
+        assert!(swap.ready_to_reveal(&view, edge + 60, edge + 60).is_ok());
+        assert!(!swap.tick_chain(edge + 60, edge + 60));
+        assert_eq!(swap.step, Step::Claiming);
+        // Declined in Wallet: nothing went out, so checked again in full before the next request.
+        swap.claim_not_sent();
         assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
         assert_eq!(swap.step, Step::CheckEvmLock);
         swap.step = Step::Claiming;
+        swap.ready_to_reveal(&view, edge, edge).unwrap();
         // Broadcast: kept claiming while it can land, never once it cannot, nor on a spent lock.
         swap.claim_broadcast("0xab".into());
         assert!(swap.ready_to_reveal(&view, NOW + 2 * H - 1, NOW + 9 * H).is_ok());
         assert!(swap.ready_to_reveal(&view, NOW + 2 * H, 0).is_err());
         assert!(swap.ready_to_reveal(&spent, NOW, NOW).is_err());
         assert_eq!(swap.step, Step::Claiming, "the secret is out: never back to waiting for a lock");
-        assert!(swap.still_safe_to_send(NOW + 2 * H - 1, NOW + 9 * H));
-        assert!(!swap.still_safe_to_send(NOW + 2 * H, 0));
+        assert!(swap.still_safe_to_send(false, NOW + 2 * H - 1, NOW + 9 * H));
+        assert!(!swap.still_safe_to_send(false, NOW + 2 * H, 0));
+        swap.claim_not_sent();
+        assert!(swap.claim_sent, "once broadcast, the secret counts as out for good");
         swap.step = Step::CheckEvmLock;
         assert!(swap.claim_tx(&secret).is_err(), "a claim is built only while claiming");
         swap.step = Step::Claiming;
@@ -1099,11 +1132,11 @@ mod tests {
         assert!(claiming.leave_claiming_for_refund(NOW + 5 * H));
         assert_eq!(claiming.step, Step::RefundingNpt);
         assert!(!claiming.leave_claiming_for_refund(NOW + 6 * H), "only from claiming");
-        // Asked but not broadcast, and too late to reveal after an approval: back to waiting,
-        // then the NPT refund.
+        // Not asked for yet (or declined), and too late to reveal after an approval: back to
+        // waiting, then the NPT refund.
         let mut late = started(true);
         late.step = Step::Claiming;
-        late.claim_sent = true;
+        late.claim_sent = false;
         late.evm_refund_after = Some(NOW + H);
         late.neptune_refund_ms = Some((NOW + 5 * H) * 1000);
         assert!(!late.tick(NOW + 1));
