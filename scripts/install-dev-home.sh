@@ -60,25 +60,31 @@ manifest["external"]["neptune-provider"] = {
 json.dump(manifest, open(path, "w"), indent=2)
 PY
 
-# The fork's wallet provider (it lets this app ask Wallet for an account), when built:
-#   (cd <runtime fork>/capsules/wallet-provider && cargo build --release)
-#   WALLET_PROVIDER=<that target/release/wallet-provider> scripts/install-dev-home.sh
-if [ -n "${WALLET_PROVIDER:-}" ]; then
-  test -x "$WALLET_PROVIDER" || { echo "no wallet provider at $WALLET_PROVIDER" >&2; exit 1; }
-  [ -f "$DATA/bin/wallet-provider.release" ] || cp "$DATA/bin/wallet-provider" "$DATA/bin/wallet-provider.release"
-  cp "$WALLET_PROVIDER" "$DATA/bin/wallet-provider.new" && mv "$DATA/bin/wallet-provider.new" "$DATA/bin/wallet-provider"
-  WSUM="sha256:$(shasum -a 256 "$DATA/bin/wallet-provider" | cut -d' ' -f1)"
-  WSIZE="$(stat -f %z "$DATA/bin/wallet-provider")"
-  python3 -I - "$DATA/components.json" "$WSUM" "$WSIZE" <<'PY'
+# The fork's own builds of host providers, when given (keeps the release copy once):
+#   wallet-provider: it lets this app ask Wallet for an account;
+#   chain-provider: it takes an app's gas limit, so a claim's secret reaches no
+#   endpoint before it is approved (the app's claims name one).
+#   (cd <runtime fork>/capsules/<name> && cargo build --release)
+#   WALLET_PROVIDER=<…/target/release/wallet-provider> CHAIN_PROVIDER=<…/target/release/chain-provider> scripts/install-dev-home.sh
+install_fork_provider() {
+  name=$1 built=$2
+  test -x "$built" || { echo "no $name at $built" >&2; exit 1; }
+  [ -f "$DATA/bin/$name.release" ] || cp "$DATA/bin/$name" "$DATA/bin/$name.release"
+  cp "$built" "$DATA/bin/$name.new" && mv "$DATA/bin/$name.new" "$DATA/bin/$name"
+  FSUM="sha256:$(shasum -a 256 "$DATA/bin/$name" | cut -d' ' -f1)"
+  FSIZE="$(stat -f %z "$DATA/bin/$name")"
+  python3 -I - "$DATA/components.json" "$name" "$FSUM" "$FSIZE" <<'PY'
 import json, sys
-path, checksum, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+path, name, checksum, size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 manifest = json.load(open(path))
-entry = manifest["external"]["wallet-provider"]["platforms"]["darwin-arm64"]
+entry = manifest["external"][name]["platforms"]["darwin-arm64"]
 entry["checksum"], entry["size"] = checksum, size
 json.dump(manifest, open(path, "w"), indent=2)
 PY
-  echo "installed the fork's wallet-provider"
-fi
+  echo "installed the fork's $name"
+}
+if [ -n "${WALLET_PROVIDER:-}" ]; then install_fork_provider wallet-provider "$WALLET_PROVIDER"; fi
+if [ -n "${CHAIN_PROVIDER:-}" ]; then install_fork_provider chain-provider "$CHAIN_PROVIDER"; fi
 
 # Home's clipboard bridge allows only listed apps; let this one copy its address.
 python3 -I - "$DATA/capsules/home/browser/home-clipboard-protocol.js" <<'PY'
