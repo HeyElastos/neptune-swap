@@ -33,6 +33,47 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
+/// A provider kept running, as the Runtime keeps it: its lock watch ticks while it runs.
+struct Running {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Running {
+    fn start(data: &str) -> Result<Self> {
+        let config = r#"{"networks":[{"id":"neptune-regtest","rpc":"http://127.0.0.1:9797"}],"base_rpc":["http://127.0.0.1:8545"]}"#;
+        let mut child = std::process::Command::new("../../target/release/neptune-provider")
+            .env("NEPTUNE_PROVIDER_DATA", data)
+            .env("NEPTUNE_PROVIDER_CONFIG", config)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()?;
+        let (stdin, stdout) = (child.stdin.take().context("stdin")?, child.stdout.take().context("stdout")?);
+        Ok(Self { child, stdin, stdout: std::io::BufReader::new(stdout) })
+    }
+
+    fn call(&mut self, op: &str, mut body: serde_json::Value) -> Result<serde_json::Value> {
+        use std::io::{BufRead, Write};
+        body["op"] = json!(op);
+        body["network"] = json!("neptune-regtest");
+        writeln!(self.stdin, "{body}")?;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        let reply: serde_json::Value = serde_json::from_str(&line)?;
+        anyhow::ensure!(reply["status"] == "ok", "{op}: {reply}");
+        Ok(reply["data"].clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn provider(data: &str) -> Provider {
     Provider {
         binary: "../../target/release/neptune-provider".into(),
@@ -234,9 +275,9 @@ fn the_user_gives_eth_for_npt() -> Result<()> {
     let w = World::new()?;
     w.sync()?;
     let eth = Asset { chain: Chain::Base, symbol: "ETH".into() };
-    // The solver gives 2 NPT per 1 ETH, 0.5 to 10 NPT a swap.
-    let o = offer(Asset::npt(), eth.clone(), 2 * NAU, 10u128.pow(18), NAU / 2, 10 * NAU);
-    let intent = o.intent_for("34".repeat(16), Amount::new(25 * 10u128.pow(16)), now() + 600).context("intent")?;
+    // The solver gives 2 NPT per 1 ETH, 0.2 to 10 NPT a swap.
+    let o = offer(Asset::npt(), eth.clone(), 2 * NAU, 10u128.pow(18), NAU / 5, 10 * NAU);
+    let intent = o.intent_for("34".repeat(16), Amount::new(15 * 10u128.pow(16)), now() + 600).context("intent")?;
     let (mut swap, mut deal) = quote_and_accept(&w, intent, &o, &w.user_wallet.address)?;
     assert_eq!(swap.step, Step::CheckNptLock, "the solver locked its NPT at once");
 
@@ -267,6 +308,14 @@ fn the_user_gives_eth_for_npt() -> Result<()> {
     let notice = swap.evm_lock_sent(block, now()).map_err(anyhow::Error::msg)?;
     let _: intents_protocol::Decoded<EvmLocked> = decode(&w.to_solver(&notice)?, now(), Net::Test)?;
 
+    // The page closes here. The user's wallet, kept running as the Home keeps it, watches the
+    // locks and claims the NPT itself once the solver's claim shows the secret (NS-a908f0-09).
+    let user_data = std::env::var("NEPTUNE_SWAP_E2E")?.split(',').next().unwrap_or_default().to_string();
+    let mut wallet = Running::start(&user_data)?;
+    let before = wallet.call("wallet_balance", json!({}))?["balance"]["total"].as_str().unwrap_or_default().to_string();
+    let watching = wallet.call("htlc_watch", swap.watch_request().map_err(anyhow::Error::msg)?)?;
+    assert_eq!(watching["watching"], true, "{watching}");
+
     // The solver checks it, waits for confirmations and claims: the secret goes public.
     wait("the solver's claim on Base", 60, || {
         w.mine_evm(1)?;
@@ -275,23 +324,19 @@ fn the_user_gives_eth_for_npt() -> Result<()> {
     })?;
     println!("solver: {}", deal.line);
 
-    // The user reads the secret from the Claimed log and claims its NPT.
     let id = swap.evm_id().unwrap();
     assert_eq!(id, premium_id, "the lock the premium named");
     let premium = solver::deal::premium_view(&w.evm, &id, &w.solver_wallet.address)?;
     assert!(premium.bound && premium.settled, "bound, and back to the solver with its claim");
-    let logs = w.evm.logs(&HTLC_ADDRESS, &evm_htlc::keccak(b"Claimed(bytes32,bytes32)"), &id, block)?;
-    let hash_lock = swap.hash_lock().unwrap();
-    let secret = logs.iter().find_map(|l| evm_htlc::claimed_secret(&l.as_log(), &HTLC_ADDRESS, &id, &hash_lock)).context("no secret")?;
-    let mut request = swap.npt_claim_request(&secret).map_err(anyhow::Error::msg)?;
-    request["background"] = json!(false);
-    let before = w.user_npt.balance()?;
-    w.user_npt.call("htlc_claim", request)?;
-    let after = wait("the user's NPT", 120, || {
-        let b = w.user_npt.balance()?;
+    let _ = block;
+
+    // No page: the wallet's own watch claims the NPT (a tick every 30 s, then the proof).
+    let after = wait("the wallet's own NPT claim", 300, || {
+        wallet.call("wallet_sync", json!({}))?;
+        let b = wallet.call("wallet_balance", json!({}))?["balance"]["total"].as_str().unwrap_or_default().to_string();
         Ok((b != before).then_some(b))
     })?;
-    println!("user NPT: {before} → {after}");
-    swap.finish("claimed");
+    println!("user NPT, claimed by the wallet with the page closed: {before} → {after}");
+    swap.finish("claimed by the wallet");
     Ok(())
 }

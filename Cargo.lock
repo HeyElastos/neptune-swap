@@ -4043,6 +4043,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
+ "evm-htlc",
  "flate2",
  "intents-protocol",
  "light-core",

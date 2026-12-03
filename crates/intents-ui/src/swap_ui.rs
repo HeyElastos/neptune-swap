@@ -940,6 +940,19 @@ async fn step(
             tell(token, swap, &sealed, now).await?;
         }
         Step::AwaitSecret | Step::RefundingEvm => {
+            // The wallet watches the locks too, so the NPT is claimed with this page closed. An
+            // older provider without the watch changes nothing: the page claims as before.
+            if !swap.watched {
+                if let Ok(reply) = provider("htlc_watch", network, swap.watch_request()?, token).await {
+                    swap.watched = reply["watching"] == true;
+                    if swap.watched {
+                        swap.line = format!(
+                            "Locked on Base. Keep this Home running until {}: your wallet claims your NPT as soon as the trader takes its side, also with Neptune Swap closed.",
+                            swap.present_until().unwrap_or_default()
+                        );
+                    }
+                }
+            }
             let ns = namespace(swap)?;
             let (id, hash_lock) = (swap.evm_id().ok_or("no Base lock")?, swap.hash_lock().ok_or("no hash lock")?);
             // Always look for the secret first: a claim in the last block before the refund

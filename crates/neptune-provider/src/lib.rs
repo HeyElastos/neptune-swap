@@ -189,6 +189,15 @@ enum Request {
         #[serde(default)]
         background: bool,
     },
+    HtlcWatch {
+        network: String,
+        note: HtlcNote,
+        claim_index: u64,
+        #[serde(default)]
+        from_height: u64,
+        lock_id: String,
+        from_block: u64,
+    },
     HtlcRefund {
         network: String,
         swap_id: String,
@@ -226,6 +235,10 @@ struct Config {
     /// the user before the capsule may call `prices`.
     #[serde(default)]
     price_sources: bool,
+    /// Base sources (`http://` on this computer, or `https://`) the provider reads swap locks'
+    /// `Claimed` logs from, to claim a received lock for a page that is closed (`htlc_watch`).
+    #[serde(default)]
+    base_rpc: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,11 +299,12 @@ pub struct Provider {
     wallets: Wallets,
     price_sources: bool,
     prices: prices::Prices,
+    base_rpc: Vec<String>,
 }
 
 impl Default for Provider {
     fn default() -> Self {
-        Self { networks: Vec::new(), wallets: Wallets::new(None), price_sources: false, prices: Default::default() }
+        Self { networks: Vec::new(), wallets: Wallets::new(None), price_sources: false, prices: Default::default(), base_rpc: Vec::new() }
     }
 }
 
@@ -303,6 +317,7 @@ impl Provider {
             wallets: Wallets::new(std::env::var_os("NEPTUNE_PROVIDER_DATA").map(PathBuf::from)),
             price_sources: false,
             prices: Default::default(),
+            base_rpc: Vec::new(),
         };
         if let Ok(raw) = std::env::var("NEPTUNE_PROVIDER_CONFIG") {
             let configured = serde_json::from_str(&raw).map_err(|e| e.to_string()).and_then(|c| provider.configure(c));
@@ -401,6 +416,10 @@ impl Provider {
             Request::HtlcClaim { network, note, preimage, claim_index, fee, from_height, background } => self.wallet(&network, |w, n| {
                 w.wallets.htlc_claim(&n.id, n.chain, note, &preimage, claim_index, &fee, from_height, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
             }),
+            // Like a claim: it only ever pays this wallet.
+            Request::HtlcWatch { network, note, claim_index, from_height, lock_id, from_block } => self.wallet(&network, |w, n| {
+                w.wallets.htlc_watch(&n.id, note, claim_index, from_height, &lock_id, from_block, w.base_rpc.len())
+            }),
             Request::HtlcRefund { network, swap_id, fee, background } => self.wallet(&network, |w, n| {
                 w.wallets.htlc_refund(&n.id, n.chain, &swap_id, &fee, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
             }),
@@ -435,9 +454,30 @@ impl Provider {
             let chain = chain_of(&network.id)?;
             networks.push(Network { id: network.id, chain, rpc });
         }
+        for url in &config.base_rpc {
+            let local = url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:");
+            if !local && !url.starts_with("https://") {
+                return Err(format!("a Base source is http:// on this computer or https://, not {url:?}"));
+            }
+        }
         self.networks = networks;
         self.price_sources = config.price_sources;
+        self.base_rpc = config.base_rpc;
         Ok(())
+    }
+
+    /// One pass of the lock watch (`htlc_watch`): claims received locks whose secret showed on
+    /// Base, whether or not a page is open. Asked by the provider's own loop.
+    pub fn tick(&self) {
+        let sources: Vec<wallet::HttpBase> = self.base_rpc.iter().map(|u| wallet::HttpBase(u.clone())).collect();
+        let bases: Vec<&dyn wallet::Base> = sources.iter().map(|b| b as &dyn wallet::Base).collect();
+        for n in &self.networks {
+            if let Err(e) = self.wallets.watch_tick(&n.id, n.chain, &HttpNode(n.rpc.clone()), &bases, now_ms()) {
+                if e.downcast_ref::<wallet::NoSwapFile>().is_none() {
+                    eprintln!("neptune-provider: lock watch on {}: {e:#}", n.id);
+                }
+            }
+        }
     }
 
     /// Starting a swap (a swap key, a secret, a lock, an offer) on main net is refused, whatever

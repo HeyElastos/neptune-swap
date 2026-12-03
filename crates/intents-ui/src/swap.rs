@@ -158,6 +158,10 @@ pub struct Swap {
     pub premium_sent: Option<u64>,
     #[serde(default)]
     pub premium_back_sent: Option<u64>,
+    /// Gets NPT: the wallet watches this swap's locks and claims the NPT itself once the
+    /// trader's claim on Base shows the secret, with the page closed too (`htlc_watch`).
+    #[serde(default)]
+    pub watched: bool,
 }
 
 /// What to do with an accepted swap whose quote expired before its NPT lock was confirmed.
@@ -225,6 +229,7 @@ impl Swap {
             height_at_accept: None,
             premium_sent: None,
             premium_back_sent: None,
+            watched: false,
         };
         Ok((swap, sealed))
     }
@@ -515,6 +520,18 @@ impl Swap {
         self.step = Step::CheckEvmLock;
         self.line = "The trader locked on Base; checking it on the chain.".into();
         Ok(())
+    }
+
+    /// Gets NPT: the provider's `htlc_watch` request for this swap: it then claims the NPT
+    /// itself as soon as the trader's claim on Base shows the secret, page open or not.
+    pub fn watch_request(&self) -> Result<Value, String> {
+        Ok(json!({
+            "note": self.note.clone().ok_or("no lock note")?,
+            "claim_index": self.claim_index.ok_or("no claim key")?,
+            "from_height": self.from_height.unwrap_or(0),
+            "lock_id": self.evm_id.clone().ok_or("no Base lock")?,
+            "from_block": self.evm_from_block.unwrap_or(0),
+        }))
     }
 
     /// Gives NPT: the trader's Base lock, found on chain by the id its agreed terms give

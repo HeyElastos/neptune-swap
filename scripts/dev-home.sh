@@ -23,5 +23,9 @@ export BASE_RPC_URL="${BASE_RPC_URL:-http://127.0.0.1:8545}"
 # swap, and starts none without one. Here both are the one local chain (plumbing only); a
 # real second source is another provider's endpoint.
 export BASE_SECOND_RPC_URL="${BASE_SECOND_RPC_URL:-http://127.0.0.1:8545}"
+# The provider reads the same two Base sources to claim a received NPT lock itself once the
+# trader's claim shows the secret, with the app's page closed (htlc_watch).
+NEPTUNE_PROVIDER_CONFIG=$(printf '%s' "$NEPTUNE_PROVIDER_CONFIG" | sed "s|}\$|,\"base_rpc\":[\"$BASE_RPC_URL\",\"$BASE_SECOND_RPC_URL\"]}|")
+export NEPTUNE_PROVIDER_CONFIG
 cd "$DEV_HOME"
 exec "$RUNTIME" gateway --addr localhost:61180

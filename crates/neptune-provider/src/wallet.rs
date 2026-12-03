@@ -14,6 +14,8 @@ mod journal;
 mod swaps;
 pub use swaps::NoSwapFile;
 mod view;
+mod watch;
+pub(crate) use watch::{Base, HttpBase};
 #[cfg(test)]
 pub(crate) mod test_chain;
 

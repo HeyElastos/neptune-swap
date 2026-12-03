@@ -68,6 +68,15 @@
           "operation": "htlc_claim"
         },
         {
+          "id": "swap.watch",
+          "description": "Have the wallet claim a received NPT lock itself once its secret shows on Base, with this page closed",
+          "risk": "payment",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "elastos://neptune/*",
+          "operation": "htlc_watch"
+        },
+        {
           "id": "swap.refund",
           "description": "Take back this wallet's NPT lock after its timeout",
           "risk": "payment",

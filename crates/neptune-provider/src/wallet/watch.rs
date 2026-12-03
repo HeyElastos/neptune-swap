@@ -1,0 +1,191 @@
+//! Claims a received swap lock for a page that is closed (the review's NS-a908f0-09).
+//!
+//! The NPT receiver can claim only once the other side's claim on Base makes the secret public,
+//! and that may come at the last allowed moment. The page registers the lock here
+//! (`htlc_watch`); while the Home runs, the provider reads the Base lock's `Claimed` log on
+//! every tick and, once it shows the secret, claims the NPT itself, the same claim the page
+//! would send (it only pays this wallet). Any Base source is safe to read for this: a secret
+//! counts only when it opens the lock's hash lock, so a source can hide it, never forge it.
+
+use evm_htlc::{claimed_secret, keccak, log_pages, parse_word, Log, Word, HTLC_ADDRESS};
+use light_core::swap::HtlcNote;
+use serde::{Deserialize, Serialize};
+
+use super::swaps::{self, Proving};
+use super::*;
+
+/// The most locks watched at once.
+const WATCHES_MAX: usize = 64;
+/// How long a claim is given to land before it is asked again.
+const CLAIM_AGAIN_MS: u64 = 20 * 60 * 1000;
+/// Blocks searched again below the last searched height on every tick: a reorganisation can
+/// move a `Claimed` log.
+const REORG_BLOCKS: u64 = 64;
+/// A lock whose secret never showed is dropped this long after its refund time (the giver has
+/// taken it back by then).
+const GIVE_UP_MS: u64 = 48 * 3600 * 1000;
+const BASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Watch {
+    note: HtlcNote,
+    claim_index: u64,
+    from_height: u64,
+    /// The Base lock whose claim shows the secret (hex), and the block to search from.
+    lock_id: String,
+    from_block: u64,
+    #[serde(default)]
+    searched_to: Option<u64>,
+    #[serde(default)]
+    claim_asked_ms: Option<u64>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    line: String,
+}
+
+/// What a JSON-RPC Base source answers, over HTTP.
+pub(crate) trait Base {
+    fn call(&self, method: &str, params: Value) -> Result<Value>;
+}
+
+/// A Base source at a URL: `http://` on this computer, or `https://`.
+pub(crate) struct HttpBase(pub String);
+
+impl Base for HttpBase {
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let reply: Value = ureq::builder()
+            .redirects(0)
+            .build()
+            .post(&self.0)
+            .timeout(BASE_TIMEOUT)
+            .set("content-type", "application/json")
+            .send_string(&body.to_string())
+            .map_err(|e| anyhow::anyhow!("the Base source did not answer: {e}"))?
+            .into_string()
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(serde_json::from_str(&text)?))?;
+        reply.get("result").cloned().with_context(|| format!("the Base source refused {method}: {}", reply["error"]))
+    }
+}
+
+fn quantity(v: &Value) -> Option<u64> {
+    u64::from_str_radix(v.as_str()?.strip_prefix("0x")?, 16).ok()
+}
+
+/// The secret a `Claimed` log of `id` shows on `base`, searched from `from` up to its latest
+/// block; and that block.
+fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64) -> Result<(Option<Word>, u64)> {
+    let latest = quantity(&base.call("eth_blockNumber", json!([]))?).context("no block number")?;
+    let topic = evm_htlc::hex(&keccak(b"Claimed(bytes32,bytes32)"));
+    for (start, end) in log_pages(from, latest) {
+        let filter = json!({ "address": evm_htlc::hex(&HTLC_ADDRESS), "topics": [topic, evm_htlc::hex(id)], "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}") });
+        for log in base.call("eth_getLogs", json!([filter]))?.as_array().into_iter().flatten() {
+            let Some(address) = log["address"].as_str().and_then(evm_htlc::parse_address) else { continue };
+            let topics: Vec<Word> = log["topics"].as_array().into_iter().flatten().filter_map(|t| t.as_str().and_then(parse_word)).collect();
+            let Some(data) = log["data"].as_str().and_then(evm_htlc::parse_hex) else { continue };
+            if let Some(secret) = claimed_secret(&Log { address: &address, topics: &topics, data: &data }, &HTLC_ADDRESS, id, hash_lock) {
+                return Ok((Some(secret), latest));
+            }
+        }
+    }
+    Ok((None, latest))
+}
+
+impl Wallets {
+    fn watches(&self, network_id: &str) -> Result<Vec<Watch>> {
+        match fs::read(self.dir(network_id)?.join("watches.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save_watches(&self, network_id: &str, watches: &[Watch]) -> Result<()> {
+        super::write_flushed(&self.dir(network_id)?, "watches.json", &serde_json::to_vec(watches)?)
+    }
+
+    /// Watches a received lock (`note`, claimable with this wallet's key at `claim_index`) for
+    /// the secret its Base counterpart's claim shows (`lock_id`, searched from `from_block`),
+    /// and claims it then. Asked again for the same lock, it keeps what it found so far.
+    #[allow(clippy::too_many_arguments)]
+    pub fn htlc_watch(&self, network_id: &str, note: HtlcNote, claim_index: u64, from_height: u64, lock_id: &str, from_block: u64, sources: usize) -> Result<Value> {
+        ensure!(claim_index < swaps::SWAP_INDEX_MAX, "a swap key index is below 2^31");
+        note.check()?;
+        ensure!(parse_word(lock_id).is_some(), "a Base lock id is 32 bytes");
+        let key = note.addition_record().canonical_commitment.to_hex();
+        let mut watches = self.watches(network_id)?;
+        let watching = sources > 0;
+        if !watches.iter().any(|w| w.note.addition_record().canonical_commitment.to_hex() == key) {
+            watches.retain(|w| !w.done);
+            ensure!(watches.len() < WATCHES_MAX, "this wallet watches {WATCHES_MAX} locks already");
+            let line = if watching { "watching Base for the secret" } else { "no Base source configured: the page must claim" };
+            watches.push(Watch { note, claim_index, from_height, lock_id: lock_id.trim_start_matches("0x").to_string(), from_block, searched_to: None, claim_asked_ms: None, done: false, line: line.into() });
+            self.save_watches(network_id, &watches)?;
+        }
+        let w = watches.iter().find(|w| w.note.addition_record().canonical_commitment.to_hex() == key).context("watch")?;
+        Ok(json!({ "watching": watching && !w.done, "claim_asked": w.claim_asked_ms.is_some(), "done": w.done, "line": w.line }))
+    }
+
+    /// One pass over the watched locks: claims those whose secret shows on any of `bases`,
+    /// drops those settled. Errors of one lock never stop the others.
+    pub(crate) fn watch_tick(&self, network_id: &str, network: Network, node: &dyn Node, bases: &[&dyn Base], now_ms: u64) -> Result<()> {
+        let mut watches = self.watches(network_id)?;
+        if watches.iter().all(|w| w.done) || bases.is_empty() {
+            return Ok(());
+        }
+        for w in watches.iter_mut().filter(|w| !w.done) {
+            if let Err(e) = self.watch_one(network_id, network, w, node, bases, now_ms) {
+                w.line = format!("{e:#}");
+            }
+        }
+        self.save_watches(network_id, &watches)
+    }
+
+    fn watch_one(&self, network_id: &str, network: Network, w: &mut Watch, node: &dyn Node, bases: &[&dyn Base], now_ms: u64) -> Result<()> {
+        // A claim asked for: settled once the lock is spent, by anyone; asked again after a while.
+        if let Some(asked) = w.claim_asked_ms {
+            let spent = self.htlc_spent(network_id, None, Some(w.note.clone()), w.from_height, node)?;
+            if spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH {
+                w.done = true;
+                w.line = if spent["by_claim"] == true { "claimed".into() } else { "taken back by the giver".into() };
+                return Ok(());
+            }
+            if now_ms < asked + CLAIM_AGAIN_MS || spent["spent"] == true {
+                return Ok(());
+            }
+        }
+        let id = parse_word(&w.lock_id).context("lock id")?;
+        let hash_lock = parse_word(&w.note.hash_lock).context("hash lock")?;
+        let from = w.searched_to.map_or(w.from_block, |to| to.saturating_sub(REORG_BLOCKS).max(w.from_block));
+        let mut secret = None;
+        let mut searched = None;
+        for base in bases {
+            match secret_on(*base, &id, &hash_lock, from) {
+                Ok((found, latest)) => {
+                    searched = Some(searched.map_or(latest, |s: u64| s.min(latest)));
+                    secret = secret.or(found);
+                }
+                Err(e) => w.line = format!("{e:#}"),
+            }
+        }
+        let Some(secret) = secret else {
+            if let Some(latest) = searched {
+                w.searched_to = Some(latest);
+            }
+            if now_ms > w.note.refund_after_ms + GIVE_UP_MS {
+                w.done = true;
+                w.line = "the secret never showed; the giver has taken the lock back".into();
+            }
+            return Ok(());
+        };
+        // The claim stays open past the refund time (it races the giver's refund then).
+        let fee = intents_protocol::npt_claim_fee(now_ms, w.note.refund_after_ms);
+        let preimage = evm_htlc::hex(&secret)[2..].to_string();
+        self.htlc_claim(network_id, network, w.note.clone(), &preimage, w.claim_index, fee, w.from_height, now_ms, node, Proving::Background)?;
+        w.claim_asked_ms = Some(now_ms);
+        w.line = "the secret is public; NPT claim submitted".into();
+        Ok(())
+    }
+}

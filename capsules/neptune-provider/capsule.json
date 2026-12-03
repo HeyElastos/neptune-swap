@@ -70,6 +70,7 @@
           "wallet_send",
           "htlc_lock",
           "htlc_claim",
+          "htlc_watch",
           "htlc_refund",
           "htlc_cancel"
         ]
@@ -193,6 +194,15 @@
           "audit": "full",
           "resource": "elastos://neptune/*",
           "operation": "htlc_claim"
+        },
+        {
+          "id": "swap.watch",
+          "description": "Claim a received swap lock once its secret shows on the other chain, page open or not",
+          "risk": "payment",
+          "approval": "runtime_policy",
+          "audit": "full",
+          "resource": "elastos://neptune/*",
+          "operation": "htlc_watch"
         },
         {
           "id": "swap.refund",
