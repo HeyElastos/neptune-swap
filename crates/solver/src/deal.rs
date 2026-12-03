@@ -549,7 +549,7 @@ impl Deal {
                     "note": self.note.clone().context("no note")?,
                     "preimage": hex(&secret)[2..],
                     "claim_index": self.claim_index,
-                    "fee": NPT_FEE,
+                    "fee": intents_protocol::npt_claim_fee(now_secs() * 1000, self.neptune_refund_ms),
                     "from_height": self.from_height,
                 }),
             )?;

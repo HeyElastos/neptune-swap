@@ -735,7 +735,7 @@ impl Swap {
             "note": self.note.clone().ok_or("no lock note")?,
             "preimage": hex(secret)[2..],
             "claim_index": self.claim_index.ok_or("no claim key")?,
-            "fee": NPT_FEE,
+            "fee": intents_protocol::npt_claim_fee(crate::runtime::now_secs() * 1000, self.neptune_refund_ms.unwrap_or(0)),
             "from_height": self.from_height.unwrap_or(0),
             "background": true,
         }))

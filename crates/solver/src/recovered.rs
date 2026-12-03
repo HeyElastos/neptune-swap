@@ -142,7 +142,7 @@ impl Recovered {
                     self.done = self.evm_lock.is_none() || self.evm_settled;
                 } else if let (Some(secret), true) = (secret, due) {
                     if now * 1000 < note["refund_after_ms"].as_u64().unwrap_or(0) {
-                        let body = json!({ "note": note, "preimage": &hex(&secret)[2..], "claim_index": claim_index, "fee": NPT_FEE, "from_height": from_height });
+                        let body = json!({ "note": note, "preimage": &hex(&secret)[2..], "claim_index": claim_index, "fee": intents_protocol::npt_claim_fee(now * 1000, note["refund_after_ms"].as_u64().unwrap_or(0)), "from_height": from_height });
                         c.neptune.call("htlc_claim", body)?;
                         self.asked_at = Some(now);
                         self.line = "NPT claim submitted".into();

@@ -78,6 +78,18 @@ pub const NEPTUNE_SETTLE_SECS: u64 = 2 * 3600;
 pub const NPT_MIN_DEPTH: u64 = 6;
 /// NPT fee per Neptune transaction of a swap (lock, claim or refund), app and solver alike.
 pub const NPT_FEE: &str = "0.05";
+
+/// The fee of an NPT claim, rising as the lock's refund time (`deadline_ms`) nears: in a full
+/// block a claim at the plain fee can be passed over, and a late claim must land first.
+pub fn npt_claim_fee(now_ms: u64, deadline_ms: u64) -> &'static str {
+    let left = deadline_ms.saturating_sub(now_ms) / 1000;
+    match left {
+        l if l > 2 * 3600 => NPT_FEE,
+        l if l > 3600 => "0.1",
+        l if l > 1800 => "0.25",
+        _ => "0.5",
+    }
+}
 /// Neptune blocks under a claim or refund before it counts as done.
 pub const NPT_SETTLED_DEPTH: u64 = 3;
 /// A party's own NPT lock that its node never saw on chain counts as never landed once that

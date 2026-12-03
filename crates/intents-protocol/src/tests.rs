@@ -385,3 +385,13 @@ fn a_neptune_key_must_be_a_digest() {
     accept.claim_key = format!("{}{}", &accept.claim_key[..64], "01000000ffffffff");
     assert!(check(&intent, &quote, &accept, 1, NOW).is_err());
 }
+
+#[test]
+fn a_claim_pays_more_as_its_deadline_nears() {
+    let h = 3_600_000;
+    assert_eq!(crate::npt_claim_fee(0, 3 * h), crate::NPT_FEE);
+    assert_eq!(crate::npt_claim_fee(0, 2 * h), "0.1");
+    assert_eq!(crate::npt_claim_fee(0, h), "0.25");
+    assert_eq!(crate::npt_claim_fee(0, h / 2), "0.5");
+    assert_eq!(crate::npt_claim_fee(5 * h, h), "0.5", "past it: the most");
+}

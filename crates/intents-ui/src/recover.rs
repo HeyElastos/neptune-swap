@@ -196,7 +196,7 @@ pub async fn step(r: &mut Recovered, network: &str, token: &str, account: Option
             let reply = match (&r.lock, secret) {
                 (Lock::Own { swap_id, .. }, _) => call("htlc_refund", json!({ "swap_id": swap_id, "fee": NPT_FEE, "background": true })).await?,
                 (Lock::Received { note, claim_index, from_height }, Some(secret)) => {
-                    let body = json!({ "note": note, "preimage": &evm_htlc::hex(&secret)[2..], "claim_index": claim_index, "fee": NPT_FEE, "from_height": from_height, "background": true });
+                    let body = json!({ "note": note, "preimage": &evm_htlc::hex(&secret)[2..], "claim_index": claim_index, "fee": intents_protocol::npt_claim_fee(now * 1000, note["refund_after_ms"].as_u64().unwrap_or(0)), "from_height": from_height, "background": true });
                     call("htlc_claim", body).await?
                 }
                 (Lock::Received { .. }, None) => return Ok(()),

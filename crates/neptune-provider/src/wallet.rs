@@ -653,12 +653,23 @@ impl Wallets {
         use intents_protocol::Message as _;
         offer.validate(now_secs).map_err(|e| anyhow::anyhow!("not a valid offer: {e}"))?;
         {
+            // Kept in the data folder too: a restarted provider keeps counting.
             let mut signed = self.offers_signed.lock().map_err(|_| anyhow::anyhow!("offers lock"))?;
+            let dir = self.dir(network_id)?;
+            if let Ok(bytes) = fs::read(dir.join("offers_signed.json")) {
+                for at in serde_json::from_slice::<Vec<u64>>(&bytes).unwrap_or_default() {
+                    if !signed.contains(&at) {
+                        signed.push(at);
+                    }
+                }
+            }
             signed.retain(|at| at + 3600 > now_secs);
             if signed.len() >= OFFER_SIGNS_PER_HOUR {
                 bail!("too many offers signed in the last hour; wait a little");
             }
             signed.push(now_secs);
+            fs::create_dir_all(&dir)?;
+            write_flushed(&dir, "offers_signed.json", &serde_json::to_vec(&*signed)?)?;
         }
         let wallet = self.load(network_id, network)?.context("no wallet")?;
         let key = ed25519_dalek::SigningKey::from_bytes(&wallet.solver_key_seed());
