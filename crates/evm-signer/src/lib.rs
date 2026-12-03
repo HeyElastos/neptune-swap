@@ -93,7 +93,11 @@ impl Node {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let text = ureq::post(&self.url)
+        // No redirects: a redirect would lead past the rule that admits a local node only.
+        let text = ureq::builder()
+            .redirects(0)
+            .build()
+            .post(&self.url)
             .timeout(std::time::Duration::from_secs(30))
             .set("content-type", "application/json")
             .send_string(&body.to_string())
@@ -267,7 +271,7 @@ impl Receipt {
         Ok(Self {
             hash: hash.to_string(),
             ok: r["status"].as_str() == Some("0x1"),
-            block: quantity(&r["blockNumber"])? as u64,
+            block: u64::try_from(quantity(&r["blockNumber"])?).context("a block number out of range")?,
             logs: r["logs"].as_array().context("logs")?.iter().map(LogEntry::from_json).collect::<Result<_>>()?,
         })
     }
@@ -292,7 +296,7 @@ impl LogEntry {
                 .map(|t| t.as_str().and_then(evm_htlc::parse_word).context("topic"))
                 .collect::<Result<_>>()?,
             data: parse_hex(l["data"].as_str().context("data")?).context("data")?,
-            block: quantity(&l["blockNumber"]).ok().map(|b| b as u64),
+            block: quantity(&l["blockNumber"]).ok().and_then(|b| u64::try_from(b).ok()),
         })
     }
 

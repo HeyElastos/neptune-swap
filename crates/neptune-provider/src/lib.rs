@@ -469,7 +469,14 @@ impl Provider {
             }),
             Request::SwapList { network } => self.wallet(&network, |w, n| w.wallets.swap_list(&n.id)),
             Request::HtlcStatus { network, swap_id, note, from_height } => self.wallet(&network, |w, n| {
-                w.wallets.htlc_status(&n.id, swap_id.as_deref(), note, from_height, &HttpNode(n.rpc.clone()))
+                let mut reply = w.wallets.htlc_status(&n.id, swap_id.as_deref(), note, from_height, &HttpNode(n.rpc.clone()))?;
+                // "Not on chain" (a lock that never landed) counts only once the second node agrees.
+                if reply["found"] == false && reply["locked"] != false && !second_agrees(n, reply["tip"].as_u64().unwrap_or(0)) {
+                    reply["tip_at_ms"] = json!(0);
+                    reply["found"] = Value::Null;
+                    reply["second_node"] = json!("the second node does not show this chain yet");
+                }
+                Ok(reply)
             }),
             Request::HtlcSecret { network, swap_id } => self.wallet(&network, |w, n| w.wallets.htlc_secret(&n.id, &swap_id)),
             Request::HtlcClaim { network, note, preimage, claim_index, fee, from_height, background } => self.wallet(&network, |w, n| {
@@ -477,7 +484,9 @@ impl Provider {
             }),
             // Like a claim: it only ever pays this wallet.
             Request::HtlcWatch { network, note, claim_index, from_height, lock_id, from_block } => self.wallet(&network, |w, n| {
-                w.wallets.htlc_watch(&n.id, note, claim_index, from_height, &lock_id, from_block, w.base_rpc.len())
+                let sources: Vec<wallet::HttpBase> = w.base_rpc.iter().map(|u| wallet::HttpBase(u.clone())).collect();
+                let bases: Vec<&dyn wallet::Base> = sources.iter().map(|b| b as &dyn wallet::Base).collect();
+                w.wallets.htlc_watch(&n.id, note, claim_index, from_height, &lock_id, from_block, &HttpNode(n.rpc.clone()), &bases)
             }),
             Request::HtlcRefund { network, swap_id, fee, background } => self.wallet(&network, |w, n| {
                 w.wallets.htlc_refund(&n.id, n.chain, &swap_id, &fee, now_ms(), &HttpNode(n.rpc.clone()), proving(background))

@@ -25,6 +25,12 @@ const REORG_BLOCKS: u64 = 64;
 /// taken it back by then).
 const GIVE_UP_MS: u64 = 48 * 3600 * 1000;
 const BASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The most log pages one lock is searched over in one tick, and the time a tick may take in
+/// all: the watch runs in the provider's one request loop and must never stall it.
+const PAGES_PER_TICK: usize = 25;
+const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// Base blocks back from the latest a watch searches from at most (about 2.3 days).
+const WATCH_SPAN_BLOCKS: u64 = 100_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Watch {
@@ -74,23 +80,28 @@ fn quantity(v: &Value) -> Option<u64> {
     u64::from_str_radix(v.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-/// The secret a `Claimed` log of `id` shows on `base`, searched from `from` up to its latest
-/// block; and that block.
-fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64) -> Result<(Option<Word>, u64)> {
+/// The secret a `Claimed` log of `id` shows on `base`, searched from `from` over at most
+/// `pages` pages and until `deadline`; and the last block searched.
+fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64, pages: usize, deadline: std::time::Instant) -> Result<(Option<Word>, u64)> {
     let latest = quantity(&base.call("eth_blockNumber", json!([]))?).context("no block number")?;
     let topic = evm_htlc::hex(&keccak(b"Claimed(bytes32,bytes32)"));
-    for (start, end) in log_pages(from, latest) {
+    let mut searched = from.saturating_sub(1);
+    for (start, end) in log_pages(from, latest).into_iter().take(pages) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         let filter = json!({ "address": evm_htlc::hex(&HTLC_ADDRESS), "topics": [topic, evm_htlc::hex(id)], "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}") });
         for log in base.call("eth_getLogs", json!([filter]))?.as_array().into_iter().flatten() {
             let Some(address) = log["address"].as_str().and_then(evm_htlc::parse_address) else { continue };
             let topics: Vec<Word> = log["topics"].as_array().into_iter().flatten().filter_map(|t| t.as_str().and_then(parse_word)).collect();
             let Some(data) = log["data"].as_str().and_then(evm_htlc::parse_hex) else { continue };
             if let Some(secret) = claimed_secret(&Log { address: &address, topics: &topics, data: &data }, &HTLC_ADDRESS, id, hash_lock) {
-                return Ok((Some(secret), latest));
+                return Ok((Some(secret), end));
             }
         }
+        searched = end;
     }
-    Ok((None, latest))
+    Ok((None, searched))
 }
 
 impl Wallets {
@@ -110,14 +121,22 @@ impl Wallets {
     /// the secret its Base counterpart's claim shows (`lock_id`, searched from `from_block`),
     /// and claims it then. Asked again for the same lock, it keeps what it found so far.
     #[allow(clippy::too_many_arguments)]
-    pub fn htlc_watch(&self, network_id: &str, note: HtlcNote, claim_index: u64, from_height: u64, lock_id: &str, from_block: u64, sources: usize) -> Result<Value> {
+    pub fn htlc_watch(&self, network_id: &str, note: HtlcNote, claim_index: u64, from_height: u64, lock_id: &str, from_block: u64, node: &dyn Node, bases: &[&dyn Base]) -> Result<Value> {
         ensure!(claim_index < swaps::SWAP_INDEX_MAX, "a swap key index is below 2^31");
         note.check()?;
         ensure!(parse_word(lock_id).is_some(), "a Base lock id is 32 bytes");
         let key = note.addition_record().canonical_commitment.to_hex();
         let mut watches = self.watches(network_id)?;
-        let watching = sources > 0;
+        let watching = !bases.is_empty();
         if !watches.iter().any(|w| w.note.addition_record().canonical_commitment.to_hex() == key) {
+            // Only a real swap lock is watched: on chain, refunding within a swap's longest
+            // lock, searched from no further back than the watch's span (a flood of made-up
+            // locks can neither fill the watch nor make it search for ever).
+            let tip = super::view::tip_now(node)?;
+            ensure!(note.refund_after_ms <= tip.timestamp_ms.saturating_add((intents_protocol::MAX_LOCK_SECS + 86_400) * 1000), "the lock refunds further ahead than a swap's");
+            ensure!(self.htlc_status(network_id, None, Some(note.clone()), from_height, node)?["found"] == true, "the lock is not on chain");
+            let latest = bases.iter().filter_map(|b| quantity(&b.call("eth_blockNumber", json!([])).ok()?)).min();
+            let from_block = latest.map_or(from_block, |l| from_block.max(l.saturating_sub(WATCH_SPAN_BLOCKS)));
             watches.retain(|w| !w.done);
             ensure!(watches.len() < WATCHES_MAX, "this wallet watches {WATCHES_MAX} locks already");
             let line = if watching { "watching Base for the secret" } else { "no Base source configured: the page must claim" };
@@ -135,15 +154,20 @@ impl Wallets {
         if watches.iter().all(|w| w.done) || bases.is_empty() {
             return Ok(());
         }
+        let deadline = std::time::Instant::now() + TICK_BUDGET;
         for w in watches.iter_mut().filter(|w| !w.done) {
-            if let Err(e) = self.watch_one(network_id, network, w, node, bases, now_ms) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if let Err(e) = self.watch_one(network_id, network, w, node, bases, now_ms, deadline) {
                 w.line = format!("{e:#}");
             }
         }
         self.save_watches(network_id, &watches)
     }
 
-    fn watch_one(&self, network_id: &str, network: Network, w: &mut Watch, node: &dyn Node, bases: &[&dyn Base], now_ms: u64) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn watch_one(&self, network_id: &str, network: Network, w: &mut Watch, node: &dyn Node, bases: &[&dyn Base], now_ms: u64, deadline: std::time::Instant) -> Result<()> {
         // A claim asked for: settled once the lock is spent, by anyone; asked again after a while.
         if let Some(asked) = w.claim_asked_ms {
             let spent = self.htlc_spent(network_id, None, Some(w.note.clone()), w.from_height, node)?;
@@ -162,7 +186,7 @@ impl Wallets {
         let mut secret = None;
         let mut searched = None;
         for base in bases {
-            match secret_on(*base, &id, &hash_lock, from) {
+            match secret_on(*base, &id, &hash_lock, from, PAGES_PER_TICK, deadline) {
                 Ok((found, latest)) => {
                     searched = Some(searched.map_or(latest, |s: u64| s.min(latest)));
                     secret = secret.or(found);
@@ -221,6 +245,10 @@ mod tests {
         }
     }
 
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
     fn claimed(contract: &[u8; 20], id: &Word, secret: &Word) -> Value {
         json!({ "address": evm_htlc::hex(contract), "topics": [evm_htlc::hex(&keccak(b"Claimed(bytes32,bytes32)")), evm_htlc::hex(id)], "data": evm_htlc::hex(secret) })
     }
@@ -245,10 +273,10 @@ mod tests {
         let (id, secret, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let hash_lock = evm_htlc::hash_lock(&secret);
         let base = |logs| FakeBase { latest: 100, logs, asked_from: RefCell::new(vec![]) };
-        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &secret)]), &id, &hash_lock, 50).unwrap(), (Some(secret), 100));
-        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &other)]), &id, &hash_lock, 50).unwrap().0, None, "a preimage that does not open the lock");
-        assert_eq!(secret_on(&base(vec![claimed(&[9; 20], &id, &secret)]), &id, &hash_lock, 50).unwrap().0, None, "another contract");
-        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &other, &secret)]), &id, &hash_lock, 50).unwrap().0, None, "another lock");
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap(), (Some(secret), 100));
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &other)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "a preimage that does not open the lock");
+        assert_eq!(secret_on(&base(vec![claimed(&[9; 20], &id, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "another contract");
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &other, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "another lock");
     }
 
     #[test]
@@ -261,10 +289,18 @@ mod tests {
         let wallet = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
         let note = lock_note(&wallet, &evm_htlc::hash_lock(&[2u8; 32]), 1_000_000);
         let id = evm_htlc::hex(&[1u8; 32]);
-        let watching = wallets.htlc_watch(NET, note.clone(), 3, 1, &id, 50, 1).unwrap();
-        assert_eq!(watching["watching"], true);
-        assert!(wallets.htlc_watch(NET, note.clone(), 1 << 31, 1, &id, 50, 1).is_err(), "a swap key index is below 2^31");
         let quiet = FakeBase { latest: 500, logs: vec![], asked_from: RefCell::new(vec![]) };
+        let made_up = lock_note(&wallet, &evm_htlc::hash_lock(&[4u8; 32]), 1_000_000);
+        assert!(wallets.htlc_watch(NET, made_up, 3, 1, &id, 50, &node, &[&quiet]).is_err(), "a lock that is not on chain");
+        node.block_with(vec![note.addition_record()], vec![]);
+        node.mine(1);
+        let far_ahead = lock_note(&wallet, &evm_htlc::hash_lock(&[5u8; 32]), u64::MAX / 2);
+        node.block_with(vec![far_ahead.addition_record()], vec![]);
+        assert!(wallets.htlc_watch(NET, far_ahead, 3, 1, &id, 50, &node, &[&quiet]).is_err(), "refunds further ahead than a swap's");
+        let watching = wallets.htlc_watch(NET, note.clone(), 3, 1, &id, 50, &node, &[&quiet]).unwrap();
+        assert_eq!(watching["watching"], true);
+        assert!(wallets.htlc_watch(NET, note.clone(), 1 << 31, 1, &id, 50, &node, &[&quiet]).is_err(), "a swap key index is below 2^31");
+        quiet.asked_from.borrow_mut().clear();
         wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 2_000_000).unwrap();
         wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 2_000_000).unwrap();
         assert_eq!(*quiet.asked_from.borrow().first().unwrap(), 50, "from the lock's block");
@@ -273,6 +309,18 @@ mod tests {
         assert!(!w.done && w.claim_asked_ms.is_none());
         wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 1_000_000 + GIVE_UP_MS + 1).unwrap();
         assert!(wallets.watches(NET).unwrap()[0].done, "given up once the giver has long taken the lock back");
+
+        // A long way to search: from no further back than the span, a bounded stretch a tick.
+        let far = FakeBase { latest: 300_000, logs: vec![], asked_from: RefCell::new(vec![]) };
+        let long = lock_note(&wallet, &evm_htlc::hash_lock(&[6u8; 32]), 1_000_000);
+        node.block_with(vec![long.addition_record()], vec![]);
+        wallets.htlc_watch(NET, long, 3, 1, &id, 1, &node, &[&far]).unwrap();
+        wallets.watch_tick(NET, NETWORK, &node, &[&far], 2_000_000).unwrap();
+        let asked = far.asked_from.borrow().clone();
+        assert_eq!(asked.first(), Some(&(300_000 - WATCH_SPAN_BLOCKS)), "no further back than the span");
+        assert_eq!(asked.len(), PAGES_PER_TICK, "a bounded stretch a tick");
+        let w = wallets.watches(NET).unwrap().into_iter().find(|w| !w.done).unwrap();
+        assert_eq!(w.searched_to, Some(300_000 - WATCH_SPAN_BLOCKS + PAGES_PER_TICK as u64 * evm_htlc::LOG_PAGE - 1), "goes on from where it came");
         fs::remove_dir_all(dir).unwrap();
     }
 }

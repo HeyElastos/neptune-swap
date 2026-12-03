@@ -25,7 +25,8 @@ through identities, not domains. Neptune Swap leans on that at every step:
   in its manifest and enforced by the runtime.
 - **Providers hold the power, behind typed doors.** Keys, proving and node access live in a
   native provider (`elastos://neptune/*`) that answers a short list of typed operations. The
-  capsule asks "pay X to Y"; it never sees a seed.
+  capsule asks "pay X to Y"; it never holds a seed (a new one is shown to the user once, to
+  write down, and is not kept by the page).
 - **The user approves, in Home.** Anything with consequences goes through a capability
   approval in Home or a passkey prompt in Wallet: sharing an account, every payment. (USD
   prices are fetched only after the user turns them on in the app; Home itself shows no

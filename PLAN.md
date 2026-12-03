@@ -306,7 +306,9 @@ capsule" is the wallet's UI. Everything is developed against a local **regtest**
 ## Known limits
 
 - The other chain's leg is public. Timing between the two locks can link them.
-- The solver sees the amount of an intent sent to it (but not who sent it).
+- The solver sees the amount of an intent sent to it, and, from the accept on, the Wallet
+  account all of a Home's swaps use: it can link one Home's swaps (the fresh `did:key` per
+  intent hides the user only from other readers of the topic).
 - Outbound connections show our IP to Neptune peers and carrier relays. The carrier's
   relay (`relay.elastos.app`) is itself a domain at the runtime's transport layer.
 - elastOS isolation is unfinished in 0.8.0 (changelog, 0.8.0-alpha.26): providers run

@@ -118,9 +118,9 @@ fn main() -> Result<()> {
     // out. Until it is checked, deals run only steps that touch Neptune alone.
     let check_chain = || -> anyhow::Result<()> {
         let (height, chain_id) = (evm.block_number()?, evm.chain_id()?);
-        // A second endpoint must be on the same chain.
-        if let Some(evm2) = &evm2 {
-            let second = evm2.chain_id()?;
+        // A second endpoint must be on the same chain. One that does not answer holds nothing
+        // back here: the claim that reads it waits for it instead.
+        if let Some(second) = evm2.as_ref().and_then(|e| e.chain_id().ok()) {
             if second != chain_id {
                 eprintln!("the second EVM endpoint is on chain {second}, the first on {chain_id}");
                 std::process::exit(1);

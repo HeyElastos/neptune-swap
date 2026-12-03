@@ -1027,22 +1027,36 @@ pub fn endpoint_chain(chain_id: u64) -> Option<Chain> {
 /// replayed intent opens no new deal until it expires, however the journal prunes finished
 /// deals and across restarts.
 pub const FINISHED_RECORD: &str = "finished-intents";
-/// Digest characters kept: 64 bits, far past any chance of two intents meeting in an hour.
-pub const FINISHED_PREFIX: usize = 16;
+/// Digest characters kept: 48 bits, far past any chance of two intents meeting in an hour.
+pub const FINISHED_PREFIX: usize = 12;
 
-/// The record for `finished` (digest → expiry), at most `max` of them: over it, the soonest to
-/// expire go first.
+/// The record for `finished` (digest → expiry), at most `max` of them, the soonest to expire
+/// going first: one string of 20 hex characters each (the digest's prefix, then the expiry as
+/// 8 hex digits), so an hour of quotes at the quote limit fits a journal record.
 pub fn finished_record(finished: &std::collections::HashMap<String, u64>, max: usize) -> Value {
     let mut kept: Vec<(&String, &u64)> = finished.iter().collect();
     kept.sort_by_key(|(_, e)| std::cmp::Reverse(**e));
     kept.truncate(max);
-    let map: serde_json::Map<String, Value> = kept.into_iter().map(|(d, e)| (d.get(..FINISHED_PREFIX).unwrap_or(d).to_string(), json!(e))).collect();
-    json!({ "finished_intents": map })
+    let packed: String = kept
+        .into_iter()
+        .filter(|(d, e)| d.len() >= FINISHED_PREFIX && **e <= u64::from(u32::MAX))
+        .map(|(d, e)| format!("{}{:08x}", &d[..FINISHED_PREFIX], e))
+        .collect();
+    json!({ "finished_intents": packed })
 }
 
-/// The unexpired digests a record holds.
+/// The unexpired digest prefixes a record holds.
 pub fn finished_from(record: &Value, now: u64) -> std::collections::HashMap<String, u64> {
-    record["finished_intents"].as_object().into_iter().flatten().filter_map(|(d, e)| Some((d.clone(), e.as_u64()?))).filter(|(_, e)| *e > now).collect()
+    let packed = record["finished_intents"].as_str().unwrap_or_default();
+    packed
+        .as_bytes()
+        .chunks_exact(FINISHED_PREFIX + 8)
+        .filter_map(|entry| {
+            let entry = std::str::from_utf8(entry).ok()?;
+            Some((entry[..FINISHED_PREFIX].to_string(), u64::from_str_radix(&entry[FINISHED_PREFIX..], 16).ok()?))
+        })
+        .filter(|(_, e)| *e > now)
+        .collect()
 }
 
 /// `poster`'s premium for the lock `id` (all zero when none was posted).
@@ -1222,6 +1236,9 @@ mod tests {
     fn finished_intents_are_kept_until_they_expire_and_bounded() {
         let finished: std::collections::HashMap<String, u64> = (0..5u64).map(|i| (format!("{i:x}{}", "0".repeat(63)), 100 + i)).collect();
         let record = finished_record(&finished, 3);
+        let full: std::collections::HashMap<String, u64> = (0..1_200u64).map(|i| (format!("{i:064x}"), 1_800_000_000 + i)).collect();
+        let bytes = serde_json::to_vec(&finished_record(&full, 1_200)).unwrap().len();
+        assert!(bytes < 32 * 1024, "an hour of quotes fits a journal record: {bytes} bytes");
         let back = finished_from(&record, 102);
         let mut kept: Vec<_> = back.iter().map(|(d, e)| (d.len(), *e)).collect();
         kept.sort();

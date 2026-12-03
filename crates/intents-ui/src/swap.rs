@@ -445,6 +445,12 @@ impl Swap {
         if let Some(ms) = request["refund_after_ms"].as_u64() {
             self.asked_refund_ms.get_or_insert(ms);
         }
+        // Wallet's prompt names the trader the NPT goes to the same way: compare the two.
+        let key: Vec<char> = request["claim_lock"].as_str().unwrap_or_default().chars().collect();
+        if key.len() > 12 {
+            let shown = format!("{}…{}", key[..8].iter().collect::<String>(), key[key.len() - 4..].iter().collect::<String>());
+            self.line = format!("Locking your NPT: approve it in the Wallet app, and check that it names the trader key {shown}.");
+        }
     }
 
     /// After the quote expired, what the provider's `htlc_status` for this swap says to do:
