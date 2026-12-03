@@ -249,6 +249,11 @@ struct NetworkConfig {
     /// `http://<loopback IP>:<port>` of the node's `--listen-rpc` (or, with
     /// `allow_remote_nodes`, `https://<host>`).
     rpc: String,
+    /// A second, independent node of the same network: a swap verdict (a lock deep enough to
+    /// lock against, a spend settled, a lock not found) counts only when it shows the same
+    /// block at the height the verdict rests on.
+    #[serde(default)]
+    second_rpc: Option<String>,
 }
 
 struct Network {
@@ -256,6 +261,21 @@ struct Network {
     chain: Chain,
     /// The node's JSON-RPC URL, ending in `/`.
     rpc: String,
+    second: Option<String>,
+}
+
+/// Whether the network's second node, when it has one, shows the same block as its first at
+/// `height` (same hash: the same chain up to there). No second node: yes. A node that cannot
+/// be read, or is behind, is a no: the verdict waits.
+fn second_agrees(network: &Network, height: u64) -> bool {
+    let Some(second) = &network.second else { return true };
+    nodes_agree(&HttpNode(network.rpc.clone()), &HttpNode(second.clone()), height)
+}
+
+/// Whether two nodes serve the same block at `height`.
+fn nodes_agree(first: &dyn wallet::Node, second: &dyn wallet::Node, height: u64) -> bool {
+    let at = |node: &dyn wallet::Node| wallet::block_at(node, height).map(|b| b.hash());
+    matches!((at(first), at(second)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The node of one network, over JSON-RPC.
@@ -400,11 +420,28 @@ impl Provider {
             }),
             Request::HtlcCheck { network, note, from_height, hash_lock, claim_index, amount_nau, least_refund_after_ms, min_depth } => {
                 self.swap_start(&network, |w, n| {
-                    w.wallets.htlc_check(&n.id, n.chain, note, from_height, &hash_lock, claim_index, &amount_nau, least_refund_after_ms, min_depth, &HttpNode(n.rpc.clone()))
+                    let mut reply = w.wallets.htlc_check(&n.id, n.chain, note, from_height, &hash_lock, claim_index, &amount_nau, least_refund_after_ms, min_depth, &HttpNode(n.rpc.clone()))?;
+                    if reply["deep_enough"] == true && !second_agrees(n, reply["tip"].as_u64().unwrap_or(0)) {
+                        reply["deep_enough"] = json!(false);
+                        reply["spendable"] = json!(false);
+                        reply["second_node"] = json!("the second node does not show this chain yet");
+                    }
+                    Ok(reply)
                 })
             }
             Request::HtlcSpent { network, swap_id, note, from_height } => self.wallet(&network, |w, n| {
-                w.wallets.htlc_spent(&n.id, swap_id.as_deref(), note.clone(), from_height, &HttpNode(n.rpc.clone()))
+                let mut reply = w.wallets.htlc_spent(&n.id, swap_id.as_deref(), note.clone(), from_height, &HttpNode(n.rpc.clone()))?;
+                // A spend not settled, and a lock not found, until the second node agrees.
+                if !second_agrees(n, reply["tip"].as_u64().unwrap_or(0)) {
+                    if reply["spent"] == true {
+                        reply["depth"] = json!(0);
+                    }
+                    if reply["found"] == false {
+                        reply["tip_at_ms"] = json!(0);
+                    }
+                    reply["second_node"] = json!("the second node does not show this chain yet");
+                }
+                Ok(reply)
             }),
             Request::JobStatus { network, job } => self.wallet(&network, |w, n| w.wallets.send_status(&n.id, n.chain, &job)),
             Request::SwapSave { network, id, record } => self.wallet(&network, |w, n| w.wallets.swap_save(&n.id, &id, record.clone())),
@@ -452,7 +489,8 @@ impl Provider {
                 eprintln!("neptune-provider: {} uses a remote node (development only)", network.id);
             }
             let chain = chain_of(&network.id)?;
-            networks.push(Network { id: network.id, chain, rpc });
+            let second = network.second_rpc.as_deref().map(|url| node_url(url, config.allow_remote_nodes)).transpose()?;
+            networks.push(Network { id: network.id, chain, rpc, second });
         }
         // None named: the Base sources the host's chain provider reads (the gateway's
         // environment), so the lock watch reads what the app's own Base reads come from.
@@ -656,4 +694,25 @@ const MAIN_NET_SWAPS: bool = false;
 
 fn proving(background: bool) -> wallet::Proving {
     if background { wallet::Proving::Background } else { wallet::Proving::Wait }
+}
+
+#[cfg(test)]
+mod second_node_tests {
+    use super::nodes_agree;
+    use crate::wallet::test_chain::{first_key, ChainNode};
+
+    #[test]
+    fn a_second_node_agrees_only_on_the_same_chain_up_to_the_height() {
+        let first = ChainNode::new();
+        first.mine(6);
+        let same = first.clone();
+        assert!(nodes_agree(&first, &same, 6));
+        let other = ChainNode::new();
+        other.mine(2);
+        other.pay(&[(&first_key(), 1)]);
+        other.mine(3);
+        assert!(!nodes_agree(&first, &other, 6), "another chain at that height");
+        let behind = ChainNode::new();
+        assert!(!nodes_agree(&first, &behind, 6), "a node behind decides nothing");
+    }
 }

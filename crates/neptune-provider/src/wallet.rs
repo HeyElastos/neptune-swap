@@ -842,6 +842,14 @@ pub(crate) fn verify_at_tip(wallet: &mut LightWallet, node: &dyn Node) -> Result
 /// Longer than any proof takes (real proving runs about half a minute per input).
 const JOB_LIMIT_MS: u64 = 60 * 60 * 1000;
 
+/// The block a node serves at `height` (an error if it serves none: behind, or lying).
+pub(crate) fn block_at(node: &dyn Node, height: u64) -> Result<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock> {
+    let served = blocks(node, height, height)?;
+    let [block] = served.as_slice() else { bail!("the node serves no block at {height}") };
+    ensure!(view::height_of(block) == height, "the node served another block than asked");
+    Ok(block.clone())
+}
+
 fn blocks(node: &dyn Node, from: u64, to: u64) -> Result<Vec<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock>> {
     rpc::parse_blocks(&node.call(rpc::get_blocks_request(from, to))?)
 }

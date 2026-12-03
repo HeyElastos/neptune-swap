@@ -91,6 +91,12 @@ shorter one, and the NPT giver reveals the secret by claiming it.
   counterparty's NPT refund time, and the ending names the contract, the lock id and the
   refund time, so it can be refunded by hand if it appears.
 
+- A second Neptune node (`second_rpc` of a network in the provider's config): a verdict that
+  moves money (a lock deep enough to lock against, a spend settled, a lock not found) counts
+  only when it serves the same block as the first at the height the verdict rests on: the
+  same chain up to there. Behind, unreadable or on another chain, the verdict waits. Without
+  one configured, verdicts rest on the one node (swaps on main net stay off meanwhile).
+
 ## 6. Fee spikes near a timeout
 
 - The claim margin (1 h on Base) is there so a claim confirms before a refund can race it.
