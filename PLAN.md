@@ -106,6 +106,14 @@ carrier reads that skipped messages cannot shorten; a sender id per swap; `htlc_
 Next: a live swap in the dev Home in both directions, an independent review of all of it,
 then publishing.
 
+Security review, second pass (2026-12-03, evening): a check of all 62 findings against the
+code found 19 not fully closed; fixed since in code with tests: 43, 35, 14, 62, 58, 55, 60,
+23 (app and host), 21, 46 (documents), 09 (the wallet's lock watch claims with the page
+closed), 06 (second sources: host broadcast, nonce and gas price; solver; a second Neptune
+node), 18 (endings only once the money is settled; claims and refunds stay prompt-free by
+design). Still open: 25 (needs Neptune, docs/lock-freeze.md), 16 (`cargo update`, needs the
+owner's go-ahead, docs/supply-chain.md), 09's machine-asleep case (a watchtower elsewhere).
+
 Swap premiums (2026-12-03, docs/premium.md): the NPT giver posts an ETH premium on Base for the
 lock it will claim; the contract pays it back with the claim, to the lock's sender with the
 refund. Protocol v4 (the Base lock refunds at the Neptune refund less the gap, fixed in
