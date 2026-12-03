@@ -189,3 +189,90 @@ impl Wallets {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::test_chain::{ChainNode, NETWORK, PHRASE};
+    use light_core::neptune_consensus::transaction::utxo::Utxo;
+    use light_core::neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+    use std::cell::RefCell;
+
+    const NET: &str = "neptune-regtest";
+
+    /// A Base source that answers from a fixed height and a list of logs.
+    struct FakeBase {
+        latest: u64,
+        logs: Vec<Value>,
+        asked_from: RefCell<Vec<u64>>,
+    }
+
+    impl Base for FakeBase {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            match method {
+                "eth_blockNumber" => Ok(json!(format!("0x{:x}", self.latest))),
+                "eth_getLogs" => {
+                    let from = u64::from_str_radix(params[0]["fromBlock"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+                    self.asked_from.borrow_mut().push(from);
+                    Ok(json!(self.logs))
+                }
+                _ => anyhow::bail!("not asked"),
+            }
+        }
+    }
+
+    fn claimed(contract: &[u8; 20], id: &Word, secret: &Word) -> Value {
+        json!({ "address": evm_htlc::hex(contract), "topics": [evm_htlc::hex(&keccak(b"Claimed(bytes32,bytes32)")), evm_htlc::hex(id)], "data": evm_htlc::hex(secret) })
+    }
+
+    fn lock_note(wallet: &LightWallet, hash_lock: &Word, refund_after_ms: u64) -> HtlcNote {
+        let mut note = HtlcNote {
+            hash_lock: evm_htlc::hex(hash_lock)[2..].to_string(),
+            refund_after_ms,
+            claim_lock: wallet.swap_lock(3).to_hex(),
+            refund_lock: wallet.swap_lock(0).to_hex(),
+            amount: "5".into(),
+            utxo: Utxo::new_native_currency(Default::default(), NativeCurrencyAmount::coins(5)),
+            sender_randomness: rand::random(),
+            receiver_preimage: rand::random(),
+        };
+        note.utxo = Utxo::new_native_currency(note.htlc().unwrap().program().hash(), NativeCurrencyAmount::coins(5));
+        note
+    }
+
+    #[test]
+    fn only_the_secret_that_opens_the_lock_counts_from_the_swap_contract() {
+        let (id, secret, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let hash_lock = evm_htlc::hash_lock(&secret);
+        let base = |logs| FakeBase { latest: 100, logs, asked_from: RefCell::new(vec![]) };
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &secret)]), &id, &hash_lock, 50).unwrap(), (Some(secret), 100));
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &other)]), &id, &hash_lock, 50).unwrap().0, None, "a preimage that does not open the lock");
+        assert_eq!(secret_on(&base(vec![claimed(&[9; 20], &id, &secret)]), &id, &hash_lock, 50).unwrap().0, None, "another contract");
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &other, &secret)]), &id, &hash_lock, 50).unwrap().0, None, "another lock");
+    }
+
+    #[test]
+    fn a_watch_searches_on_and_gives_up_long_after_the_refund_time() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let dir = std::env::temp_dir().join(format!("watch-{}-{}", std::process::id(), rand::random::<u32>()));
+        let wallets = Wallets::new(Some(dir.clone()));
+        wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+        let wallet = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let note = lock_note(&wallet, &evm_htlc::hash_lock(&[2u8; 32]), 1_000_000);
+        let id = evm_htlc::hex(&[1u8; 32]);
+        let watching = wallets.htlc_watch(NET, note.clone(), 3, 1, &id, 50, 1).unwrap();
+        assert_eq!(watching["watching"], true);
+        assert!(wallets.htlc_watch(NET, note.clone(), 1 << 31, 1, &id, 50, 1).is_err(), "a swap key index is below 2^31");
+        let quiet = FakeBase { latest: 500, logs: vec![], asked_from: RefCell::new(vec![]) };
+        wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 2_000_000).unwrap();
+        wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 2_000_000).unwrap();
+        assert_eq!(*quiet.asked_from.borrow().first().unwrap(), 50, "from the lock's block");
+        assert_eq!(*quiet.asked_from.borrow().last().unwrap(), 500 - REORG_BLOCKS, "then from what was searched, less a reorg");
+        let w = &wallets.watches(NET).unwrap()[0];
+        assert!(!w.done && w.claim_asked_ms.is_none());
+        wallets.watch_tick(NET, NETWORK, &node, &[&quiet], 1_000_000 + GIVE_UP_MS + 1).unwrap();
+        assert!(wallets.watches(NET).unwrap()[0].done, "given up once the giver has long taken the lock back");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

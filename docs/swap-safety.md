@@ -158,6 +158,13 @@ taken back if no one claimed it. A missing swap file is never read as "no swaps"
   (a watchtower) can therefore finish a swap for an offline user and gains nothing.
 - Neptune: a claim needs the secret **and** the receiver's spending key; a refund needs the
   sender's key. Nobody else can spend either path.
+- The user's own wallet claims for a closed page: the app registers its received NPT lock with
+  the provider (`htlc_watch`) before its Base lock goes out; while the Home runs, the provider
+  reads the Base lock's `Claimed` log from the host's Base sources every 30 s and, once it
+  shows the secret, claims the NPT itself (the secret counts only when it opens the hash lock,
+  so a source can hide it, never forge it). The app tells the user until when the Home must
+  run, before the Base lock and after. **Open:** a Home that is not running (a machine asleep)
+  claims nothing; that needs a watchtower elsewhere, which only the receiver's key could use.
 
 ## 8. Messages and identities
 

@@ -454,7 +454,14 @@ impl Provider {
             let chain = chain_of(&network.id)?;
             networks.push(Network { id: network.id, chain, rpc });
         }
-        for url in &config.base_rpc {
+        // None named: the Base sources the host's chain provider reads (the gateway's
+        // environment), so the lock watch reads what the app's own Base reads come from.
+        let base_rpc = if config.base_rpc.is_empty() {
+            ["BASE_RPC_URL", "BASE_SECOND_RPC_URL"].iter().filter_map(|k| std::env::var(k).ok()).filter(|u| !u.trim().is_empty()).collect()
+        } else {
+            config.base_rpc
+        };
+        for url in &base_rpc {
             let local = url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:");
             if !local && !url.starts_with("https://") {
                 return Err(format!("a Base source is http:// on this computer or https://, not {url:?}"));
@@ -462,7 +469,7 @@ impl Provider {
         }
         self.networks = networks;
         self.price_sources = config.price_sources;
-        self.base_rpc = config.base_rpc;
+        self.base_rpc = base_rpc;
         Ok(())
     }
 

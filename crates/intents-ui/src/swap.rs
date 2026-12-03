@@ -529,7 +529,11 @@ impl Swap {
             "note": self.note.clone().ok_or("no lock note")?,
             "claim_index": self.claim_index.ok_or("no claim key")?,
             "from_height": self.from_height.unwrap_or(0),
-            "lock_id": self.evm_id.clone().ok_or("no Base lock")?,
+            // The lock named, or the one this swap's terms give before it is made.
+            "lock_id": match &self.evm_id {
+                Some(id) => id.clone(),
+                None => hex(&self.planned_evm_id()?)[2..].to_string(),
+            },
             "from_block": self.evm_from_block.unwrap_or(0),
         }))
     }
@@ -722,7 +726,7 @@ impl Swap {
         self.evm_refund_after = Some(refund_after);
         self.step = Step::LockingEvm;
         self.line = format!(
-            "The trader's NPT is locked for you. Locking on Base: approve it in the Wallet app. Then keep Neptune Swap open until {}: it claims your NPT as soon as the trader takes their side.",
+            "The trader's NPT is locked for you. Locking on Base: approve it in the Wallet app. Then keep this Home running until {}: your wallet claims your NPT as soon as the trader takes their side.",
             self.present_until().unwrap_or_default()
         );
         Ok(true)
@@ -757,8 +761,9 @@ impl Swap {
         Ok(evm_htlc::lock_id(&me, &receiver, &token, self.intent.body.give_amount.units(), &hash_lock, self.evm_refund_after.ok_or("no refund time")?))
     }
 
-    /// Gets NPT: until when this page must be able to claim the NPT (the trader's NPT refund
-    /// opens then), as a time people read. Nothing claims for a closed page yet.
+    /// Gets NPT: until when the NPT must be claimed (the trader's NPT refund opens then), as a
+    /// time people read. The wallet's lock watch claims it then with the page closed, while the
+    /// Home runs (`htlc_watch`).
     pub fn present_until(&self) -> Option<String> {
         self.neptune_refund_ms.map(|ms| crate::runtime::format_time(ms.saturating_sub(intents_protocol::NEPTUNE_SETTLE_SECS * 1000)))
     }

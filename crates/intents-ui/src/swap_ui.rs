@@ -915,6 +915,13 @@ async fn step(
             let account = account_for(state, swap)?;
             // Where to look for the solver's claim from, kept before the lock goes out.
             swap.watch_from(evm_leg::latest_block(ns, token).await?);
+            // The wallet watches the lock this swap's terms give before it goes out: a page
+            // closed right after the broadcast still has its NPT claimed.
+            if !swap.watched {
+                if let Ok(reply) = provider("htlc_watch", network, swap.watch_request()?, token).await {
+                    swap.watched = reply["watching"] == true;
+                }
+            }
             save(token, network, swap).await?;
             // A token's approval first: declined, nothing is locked and it is asked again.
             let txs = swap.evm_lock_txs()?;
@@ -945,13 +952,15 @@ async fn step(
             if !swap.watched {
                 if let Ok(reply) = provider("htlc_watch", network, swap.watch_request()?, token).await {
                     swap.watched = reply["watching"] == true;
-                    if swap.watched {
-                        swap.line = format!(
-                            "Locked on Base. Keep this Home running until {}: your wallet claims your NPT as soon as the trader takes its side, also with Neptune Swap closed.",
-                            swap.present_until().unwrap_or_default()
-                        );
-                    }
                 }
+            }
+            if swap.step == Step::AwaitSecret {
+                let until = swap.present_until().unwrap_or_default();
+                swap.line = if swap.watched {
+                    format!("Locked on Base. Keep this Home running until {until}: your wallet claims your NPT as soon as the trader takes its side, also with Neptune Swap closed.")
+                } else {
+                    format!("Locked on Base. Keep Neptune Swap open until {until}: it claims your NPT as soon as the trader takes its side (this Home's wallet cannot read Base to do it alone).")
+                };
             }
             let ns = namespace(swap)?;
             let (id, hash_lock) = (swap.evm_id().ok_or("no Base lock")?, swap.hash_lock().ok_or("no hash lock")?);
