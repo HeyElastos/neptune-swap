@@ -139,3 +139,16 @@ fn remote_nodes_need_the_development_flag() {
         assert_eq!(call(&mut provider, json!({ "op": "init", "config": config }))["status"], "error", "{rpc}");
     }
 }
+
+#[test]
+fn a_remote_node_starts_no_swap() {
+    let mut provider = Provider::default();
+    let config = json!({ "allow_remote_nodes": true, "networks": [{ "id": "neptune-regtest", "rpc": "https://node.example.org" }] });
+    assert_eq!(call(&mut provider, json!({ "op": "init", "config": config }))["status"], "ok");
+    let refused = |provider: &mut Provider, request: Value| call(provider, request)["code"] == "remote_node";
+    assert!(refused(&mut provider, json!({ "op": "htlc_claim_lock", "network": "neptune-regtest" })));
+    assert!(refused(&mut provider, json!({ "op": "htlc_prepare", "network": "neptune-regtest" })));
+    // Refunds and status stay open: nothing already locked is held back.
+    let status = call(&mut provider, json!({ "op": "htlc_status", "network": "neptune-regtest", "swap_id": "aa" }));
+    assert_ne!(status["code"], "remote_node", "{status}");
+}

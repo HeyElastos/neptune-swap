@@ -352,7 +352,7 @@ impl Provider {
                 w.wallets.htlc_lock(&n.id, n.chain, &amount, &fee, &claim_lock, refund_after_ms, swap_id.as_deref(), now_ms(), &HttpNode(n.rpc.clone()), proving(background))
             }),
             Request::HtlcCheck { network, note, from_height, hash_lock, claim_index, amount_nau, least_refund_after_ms, min_depth } => {
-                self.wallet(&network, |w, n| {
+                self.swap_start(&network, |w, n| {
                     w.wallets.htlc_check(&n.id, n.chain, note, from_height, &hash_lock, claim_index, &amount_nau, least_refund_after_ms, min_depth, &HttpNode(n.rpc.clone()))
                 })
             }
@@ -408,20 +408,27 @@ impl Provider {
         Ok(())
     }
 
-    /// Runs a wallet operation on a configured network; errors become a
-    /// `wallet_error` reply with the operation's message.
     /// Starting a swap (a swap key, a secret, a lock, an offer) on main net is refused, whatever
-    /// asks: real money waits for an independent audit (docs/swap-safety.md). Claims and
-    /// refunds stay open, so nothing already locked can get stuck.
+    /// asks: real money waits for an independent audit (docs/swap-safety.md), and a swap
+    /// starts only with a node on this computer. Claims and refunds stay open, so nothing
+    /// already locked can get stuck.
     fn swap_start(&self, network: &str, op: impl FnOnce(&Self, &Network) -> anyhow::Result<Value>) -> Value {
         match self.networks.iter().find(|n| n.id == network) {
             Some(found) if found.chain == Chain::Main && !MAIN_NET_SWAPS => {
                 error("swaps_off_on_main_net", "swaps run on test networks only until an independent audit")
             }
+            // A swap rests on what the node says about locks; a node of someone else's could
+            // show a lock on no chain. Until the view is checked against a second source, only
+            // this computer's own node starts swaps or vouches for a counterparty's lock.
+            Some(found) if !found.rpc.starts_with("http://") => {
+                error("remote_node", "swaps start only with a Neptune node on this computer")
+            }
             _ => self.wallet(network, op),
         }
     }
 
+    /// Runs a wallet operation on a configured network; errors become a
+    /// `wallet_error` reply with the operation's message.
     fn wallet(&self, network: &str, op: impl FnOnce(&Self, &Network) -> anyhow::Result<Value>) -> Value {
         let Some(found) = self.networks.iter().find(|n| n.id == network) else {
             return error("unknown_network", &format!("{network} is not configured"));

@@ -14,7 +14,8 @@ use light_core::LightWallet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{blocks, prove_and_submit, submit_witness, Node, Wallets, BATCH};
+use super::view::{self, Tip};
+use super::{prove_and_submit, submit_witness, Node, Wallets};
 
 /// How a lock, claim or refund is proven: here and now (a stdio caller that waits), or on a
 /// background thread the caller follows with `job_status` (the Runtime, which does not wait
@@ -211,41 +212,46 @@ impl Wallets {
     /// counterparty, searched from `from_height`. `locked: false`: this wallet made no lock
     /// with that id, so none went out (`htlc_lock` keeps a lock before sending it).
     pub fn htlc_status(&self, network_id: &str, swap_id: Option<&str>, note: Option<HtlcNote>, from_height: u64, node: &dyn Node) -> Result<Value> {
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
+        let tip = view::tip_now(node)?;
         let located = match (swap_id, note) {
             (Some(id), _) if !self.book(network_id)?.locks.iter().any(|l| l.id == id) => {
-                return Ok(json!({ "found": false, "locked": false, "tip": tip }))
+                return Ok(json!({ "found": false, "locked": false, "tip": tip.height }))
             }
-            (Some(id), _) => self.locate_own(network_id, id, node)?,
+            (Some(id), _) => self.locate_own(network_id, id, &tip, node)?,
             (None, Some(note)) => {
                 note.check()?;
-                find(&note, from_height, tip, node)?
+                find(&note, from_height, &tip, node)?
             }
             (None, None) => bail!("name a swap_id or give a note"),
         };
         Ok(match located {
-            Some(at) => json!({ "found": true, "height": at.height, "aocl_index": at.aocl_index, "depth": tip.saturating_sub(at.height) + 1, "tip": tip }),
-            None => json!({ "found": false, "tip": tip }),
+            Some(at) => json!({ "found": true, "height": at.height, "aocl_index": at.aocl_index, "depth": tip.height.saturating_sub(at.height) + 1, "tip": tip.height }),
+            None => json!({ "found": false, "tip": tip.height }),
         })
     }
 
-    fn locate_own(&self, network_id: &str, swap_id: &str, node: &dyn Node) -> Result<Option<Located>> {
-        let (note, from) = {
+    /// Where this wallet's own lock is under `tip`. A place found before is only where the
+    /// search starts: a block replaced since may have moved the lock (or dropped it), so the
+    /// place is read again on the tip's chain every time.
+    fn locate_own(&self, network_id: &str, swap_id: &str, tip: &Tip, node: &dyn Node) -> Result<Option<Located>> {
+        let (note, sent_at, known) = {
             let book = self.book(network_id)?;
             let lock = book.locks.iter().find(|l| l.id == swap_id).context("no such swap")?;
-            if lock.located.is_some() {
-                return Ok(lock.located);
-            }
-            (lock.note.clone(), lock.sent_at_height)
+            (lock.note.clone(), lock.sent_at_height, lock.located)
         };
-        // The search first; then the swap file is read, changed and written in
-        // one step, so no copy read before a node call is ever written back.
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-        let located = find(&note, from, tip, node)?;
-        if let Some(at) = located {
+        // The searches first; then the swap file is read, changed and written in one step,
+        // so no copy read before a node call is ever written back.
+        let mut located = match known {
+            Some(at) => find(&note, at.height, tip, node)?.filter(|found| *found == at),
+            None => None,
+        };
+        if located.is_none() {
+            located = find(&note, sent_at, tip, node)?;
+        }
+        if located != known {
             let mut book = self.book(network_id)?;
             if let Some(lock) = book.locks.iter_mut().find(|l| l.id == swap_id) {
-                lock.located = Some(at);
+                lock.located = located;
                 self.save_book(network_id, &book)?;
             }
         }
@@ -272,21 +278,22 @@ impl Wallets {
         // From the seed alone when the state does not read (never saved then).
         let (mut wallet, saveable) = self.spend_wallet(network_id, network)?;
         note.check()?;
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-        let at = find(&note, from_height, tip, node)?.context("the lock is not on chain (yet)")?;
+        let tip = view::tip_now(node)?;
+        let at = find(&note, from_height, &tip, node)?.context("the lock is not on chain (yet)")?;
         let reply = json!({ "claimed": note.amount, "fee": fee.trim(), "lock_height": at.height });
-        self.spend(network_id, &mut wallet, saveable, &note, at, HtlcSpend::Claim { preimage, claim_index }, fee, now_ms, node, proving, reply)
+        self.spend(network_id, &mut wallet, saveable, &note, at, &tip, HtlcSpend::Claim { preimage, claim_index }, fee, now_ms, node, proving, reply)
     }
 
     /// Takes a lock this wallet gave back, from its refund time on.
     #[allow(clippy::too_many_arguments)]
     pub fn htlc_refund(&self, network_id: &str, network: Network, swap_id: &str, fee: &str, now_ms: u64, node: &dyn Node, proving: Proving) -> Result<Value> {
         let (mut wallet, saveable) = self.spend_wallet(network_id, network)?;
-        let at = self.locate_own(network_id, swap_id, node)?.context("the lock is not on chain (yet)")?;
+        let tip = view::tip_now(node)?;
+        let at = self.locate_own(network_id, swap_id, &tip, node)?.context("the lock is not on chain (yet)")?;
         let book = self.book(network_id)?;
         let lock = book.locks.iter().find(|l| l.id == swap_id).context("no such swap")?;
         let reply = json!({ "refunded": lock.note.amount, "fee": fee.trim(), "lock_height": at.height });
-        self.spend(network_id, &mut wallet, saveable, &lock.note, at, HtlcSpend::Refund { refund_index: lock.refund_index }, fee, now_ms, node, proving, reply)
+        self.spend(network_id, &mut wallet, saveable, &lock.note, at, &tip, HtlcSpend::Refund { refund_index: lock.refund_index }, fee, now_ms, node, proving, reply)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -297,6 +304,7 @@ impl Wallets {
         saveable: bool,
         note: &HtlcNote,
         at: Located,
+        tip: &Tip,
         spend: HtlcSpend,
         fee: &str,
         now_ms: u64,
@@ -307,6 +315,8 @@ impl Wallets {
         let snapshot = rpc::parse_membership_snapshot(
             &node.call(rpc::restore_membership_proof_request(vec![LightWallet::htlc_index_set(note, at)]))?,
         )?;
+        // Built on the chain the lock was found on, and nothing else.
+        ensure!(snapshot.synced_hash == tip.hash, "the node's chain moved while the spend was built; nothing was sent, try again");
         let witness = wallet.build_htlc_spend(note, at, spend, fee, snapshot, now_ms)?;
         // The key this spend pays is kept before anything is sent, so a spend
         // built again pays the same one and no other spend ever does. A wallet
@@ -347,32 +357,27 @@ impl Wallets {
             (None, Some(note)) => (note, from_height),
             (None, None) => bail!("name a swap_id or give a note"),
         };
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-        let Some(at) = find(&note, from, tip, node)? else {
+        // One walk to the tip: the lock, then its spend in the blocks from the lock's on.
+        let tip = view::tip_now(node)?;
+        let mut at = None;
+        let spent = view::walk(node, from, &tip, |batch| {
+            at = at.or_else(|| locate(&note, batch));
+            spent_in(&note, at?, batch, &book.spends)
+        })?;
+        let Some(at) = at else {
             // The tip's time: "not found" means something only once the node's chain reaches
             // well past the lock's refund time (a node behind or syncing knows too little).
-            let tip_at_ms = blocks(node, tip, tip)?
-                .first()
-                .map(|b| light_core::neptune_consensus::block::block_kernel::BlockKernel::from(b.kernel.clone()).header.timestamp.to_millis())
-                .unwrap_or(0);
-            return Ok(json!({ "found": false, "spent": false, "tip": tip, "tip_at_ms": tip_at_ms }));
+            return Ok(json!({ "found": false, "spent": false, "tip": tip.height, "tip_at_ms": tip.timestamp_ms }));
         };
-        let mut start = at.height;
-        let deadline = std::time::Instant::now() + SEARCH_LIMIT;
-        while start <= tip {
-            if std::time::Instant::now() >= deadline {
-                bail!("the search for the lock's spend reached block {start} of {tip} in time; ask again");
-            }
-            let end = tip.min(start + BATCH - 1);
-            if let Some((height, ours)) = spent_in(&note, at, &blocks(node, start, end)?, &book.spends) {
-                // Only the receiver claims and only the giver refunds: a spend of ours is the
-                // refund of our own lock, or the claim of a counterparty's.
+        Ok(match spent {
+            // Only the receiver claims and only the giver refunds: a spend of ours is the
+            // refund of our own lock, or the claim of a counterparty's.
+            Some((height, ours)) => {
                 let by_claim = ours != swap_id.is_some();
-                return Ok(json!({ "found": true, "spent": true, "height": height, "depth": tip.saturating_sub(height) + 1, "by_claim": by_claim, "tip": tip }));
+                json!({ "found": true, "spent": true, "height": height, "depth": tip.height.saturating_sub(height) + 1, "by_claim": by_claim, "tip": tip.height })
             }
-            start = end + 1;
-        }
-        Ok(json!({ "found": true, "spent": false, "tip": tip }))
+            None => json!({ "found": true, "spent": false, "height": at.height, "tip": tip.height }),
+        })
     }
 
     /// The NPT receiver's check of a counterparty's lock before it locks anything itself:
@@ -400,35 +405,18 @@ impl Wallets {
         let amount: i128 = amount_nau.trim().parse().context("the amount is not a whole number of nau")?;
         ensure!(note.utxo.get_native_currency_amount().to_nau() == amount, "the lock holds another amount than agreed");
         ensure!(note.refund_after_ms >= least_refund_after_ms, "the lock refunds too early");
-        let tip = rpc::parse_height(&node.call(rpc::height_request())?)?;
-        Ok(match find(&note, from_height, tip, node)? {
+        let tip = view::tip_now(node)?;
+        Ok(match find(&note, from_height, &tip, node)? {
             Some(at) => {
-                let depth = tip.saturating_sub(at.height) + 1;
-                json!({ "found": true, "depth": depth, "deep_enough": depth >= min_depth, "height": at.height, "refund_after_ms": note.refund_after_ms, "tip": tip })
+                let depth = tip.height.saturating_sub(at.height) + 1;
+                json!({ "found": true, "depth": depth, "deep_enough": depth >= min_depth, "height": at.height, "refund_after_ms": note.refund_after_ms, "tip": tip.height })
             }
-            None => json!({ "found": false, "deep_enough": false, "refund_after_ms": note.refund_after_ms, "tip": tip }),
+            None => json!({ "found": false, "deep_enough": false, "refund_after_ms": note.refund_after_ms, "tip": tip.height }),
         })
     }
 }
 
-/// How long one search of the chain may run: a slow or far-behind node must never hold a
-/// caller (the solver drives other deals' claims) for longer.
-const SEARCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Searches blocks `from..=tip` for the note's coin (never block 0: genesis
-/// holds no lock, and nodes serve no range that starts there).
-fn find(note: &HtlcNote, from: u64, tip: u64, node: &dyn Node) -> Result<Option<Located>> {
-    let mut start = from.max(1);
-    let deadline = std::time::Instant::now() + SEARCH_LIMIT;
-    while start <= tip {
-        if std::time::Instant::now() >= deadline {
-            bail!("the search for the lock reached block {start} of {tip} in time; ask again");
-        }
-        let end = tip.min(start + BATCH - 1);
-        if let Some(at) = locate(note, &blocks(node, start, end)?) {
-            return Ok(Some(at));
-        }
-        start = end + 1;
-    }
-    Ok(None)
+/// The note's coin in blocks `from..=tip`, on the tip's chain.
+fn find(note: &HtlcNote, from: u64, tip: &Tip, node: &dyn Node) -> Result<Option<Located>> {
+    view::walk(node, from, tip, |batch| locate(note, batch))
 }

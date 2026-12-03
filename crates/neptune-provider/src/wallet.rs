@@ -12,6 +12,7 @@
 
 mod journal;
 mod swaps;
+mod view;
 #[cfg(test)]
 pub(crate) mod test_chain;
 
