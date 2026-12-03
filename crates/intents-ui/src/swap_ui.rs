@@ -1142,15 +1142,25 @@ async fn claimed_after_all(swap: &mut Swap, token: &str, spent: &Value) -> Resul
         swap.fail(lost);
         return Ok(());
     };
-    if let Some(at) = evm_leg::claimed_block(ns, &id, swap.evm_from_block(), token).await? {
-        let depth = evm_leg::latest_block(ns, token).await?.saturating_sub(at) + 1;
-        let needed = swap.intent().other_chain().confirmations();
-        if depth >= needed {
-            swap.finish(format!("Swap complete: {} is in your Wallet account.", swap.want_label()));
-        } else {
-            swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
+    // Both Base sources decide: done only when both show our claim deep enough, lost only when
+    // neither shows it (a source that cannot be read decides nothing).
+    let ns2 = evm_leg::second(ns);
+    let first = evm_leg::claimed_block(ns, &id, swap.evm_from_block(), token).await?;
+    let second = evm_leg::claimed_block(&ns2, &id, swap.evm_from_block(), token).await?;
+    match (first, second) {
+        (Some(at), Some(at2)) => {
+            let latest = evm_leg::latest_block(ns, token).await?.min(evm_leg::latest_block(&ns2, token).await?);
+            let depth = latest.saturating_sub(at.max(at2)) + 1;
+            let needed = swap.intent().other_chain().confirmations();
+            if depth >= needed {
+                swap.finish(format!("Swap complete: {} is in your Wallet account.", swap.want_label()));
+            } else {
+                swap.line = format!("Claimed on Base; waiting for confirmations ({depth}/{needed}).");
+            }
+            return Ok(());
         }
-        return Ok(());
+        (Some(_), None) | (None, Some(_)) => return Err("One Base source shows your claim and the other does not yet; reading both again.".into()),
+        (None, None) => {}
     }
     let hash = swap.claim_hash.clone().filter(|h| evm_htlc::parse_word(h).is_some());
     let landed = match &hash {

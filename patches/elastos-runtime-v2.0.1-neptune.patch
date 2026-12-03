@@ -54,7 +54,7 @@ index d8dc0e77..e83923b6 100644
      if networks.is_empty() {
          return Err("at least one network is required".to_string());
 diff --git a/capsules/chain-provider/src/main.rs b/capsules/chain-provider/src/main.rs
-index 1edae0f1..4efcad70 100644
+index 1edae0f1..95334267 100644
 --- a/capsules/chain-provider/src/main.rs
 +++ b/capsules/chain-provider/src/main.rs
 @@ -83,7 +83,7 @@ impl ChainProvider {
@@ -111,7 +111,7 @@ index 1edae0f1..4efcad70 100644
          let Some(chain_id) = network.chain_id else {
              return Response::error("invalid_network", "EVM network missing chain_id");
          };
-@@ -2666,16 +2681,19 @@ impl ChainProvider {
+@@ -2666,16 +2681,49 @@ impl ChainProvider {
              },
              Err(response) => return response,
          };
@@ -123,6 +123,36 @@ index 1edae0f1..4efcad70 100644
 -            Ok(value) => match validated_rpc_quantity(&value, "gas limit") {
 -                Ok(value) => value,
 -                Err(err) => return Response::error("upstream_invalid_gas_limit", &err),
++        // The chain's second source, when the host has one: the nonce and gas price the
++        // transaction is signed with are checked against it, so one endpoint cannot make a
++        // signed transaction stick behind a gap (a nonce too high), replace an earlier one of
++        // the user's (too low) or overpay (a price far above). A second source that cannot be
++        // read changes nothing; one that disagrees stops the transaction, to be asked again.
++        if let Ok(second) = self.evm_network(&format!("{network_id}-second")) {
++            let quantity = |method: &str, params: Value| {
++                self.evm_rpc(second, method, params)
++                    .ok()
++                    .and_then(|v| validated_rpc_quantity(&v, method).ok())
++                    .and_then(|q| u128::from_str_radix(q.trim_start_matches("0x"), 16).ok())
++            };
++            let ours = |q: &str| u128::from_str_radix(q.trim_start_matches("0x"), 16).unwrap_or(u128::MAX);
++            if let Some(second_nonce) = quantity("eth_getTransactionCount", json!([from, "pending"])) {
++                if second_nonce != ours(&nonce) {
++                    return Response::error(
++                        "sources_disagree",
++                        "the chain's two sources disagree on this account's transaction count; ask again",
++                    );
++                }
++            }
++            if let Some(second_price) = quantity("eth_gasPrice", json!([])) {
++                if ours(&gas_price) > second_price.saturating_mul(2).saturating_add(1_000_000_000) {
++                    return Response::error(
++                        "sources_disagree",
++                        "the chain's first source asks a gas price far above its second's; ask again",
++                    );
++                }
++            }
++        }
 +        let gas_limit = match gas_limit {
 +            Some(gas_limit) => gas_limit.to_ascii_lowercase(),
 +            None => match self.evm_rpc(
@@ -156,7 +186,7 @@ index 9fdb61b5..e76fcb4d 100644
      BroadcastTransaction {
          network: String,
 diff --git a/capsules/chain-provider/src/tests.rs b/capsules/chain-provider/src/tests.rs
-index b88d5c2c..badb0209 100644
+index b88d5c2c..eb83d186 100644
 --- a/capsules/chain-provider/src/tests.rs
 +++ b/capsules/chain-provider/src/tests.rs
 @@ -1635,6 +1635,7 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
@@ -167,10 +197,49 @@ index b88d5c2c..badb0209 100644
      }));
  
      assert_eq!(
-@@ -1650,6 +1651,43 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
+@@ -1650,6 +1651,82 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
      assert!(data["network"].get("rpc_url").is_none());
  }
  
++fn provider_with_two_sources(first: String, second: String) -> ChainProvider {
++    let mut provider = ChainProvider::new();
++    let network = |id: &str, rpc: String| json!({
++        "id": id, "display_name": "ESC Local", "kind": "evm_json_rpc", "chain_id": 20,
++        "native_symbol": "ELA", "provider": "test", "mainnet": false, "explorer_url": null, "rpc_url": rpc
++    });
++    let init = provider.handle(Request::Init {
++        config: json!({ "networks": [network("esc-local", first), network("esc-local-second", second)] }),
++    });
++    assert!(matches!(init, Response::Ok { .. }), "{init:?}");
++    provider
++}
++
++#[test]
++fn the_nonce_and_gas_price_are_checked_against_the_second_source() {
++    let prepare = |provider: &mut ChainProvider| {
++        provider.handle(Request::PrepareTransaction {
++            network: "esc-local".to_string(),
++            from: "0x0000000000000000000000000000000000000001".to_string(),
++            to: "0x0000000000000000000000000000000000000002".to_string(),
++            value: "0x0".to_string(),
++            data: Some("0x1234".to_string()),
++            gas_limit: Some("0x30000".to_string()),
++        })
++    };
++    let first = || spawn_rpc_sequence_server(vec![("eth_getTransactionCount", json!("0x7")), ("eth_gasPrice", json!("0x3b9aca00"))]);
++    // They agree: prepared as the first source says.
++    let agrees = spawn_rpc_sequence_server(vec![("eth_getTransactionCount", json!("0x7")), ("eth_gasPrice", json!("0x3b9aca00"))]);
++    let data = ok_data(prepare(&mut provider_with_two_sources(first(), agrees)));
++    assert_eq!((data["nonce"].as_str(), data["gas_price"].as_str()), (Some("0x7"), Some("0x3b9aca00")));
++    // Another transaction count: stopped.
++    let other_nonce = spawn_rpc_sequence_server(vec![("eth_getTransactionCount", json!("0x9")), ("eth_gasPrice", json!("0x3b9aca00"))]);
++    assert_eq!(error_code(prepare(&mut provider_with_two_sources(first(), other_nonce))), "sources_disagree");
++    // A first price far above the second's (more than twice it, and 1 gwei): stopped.
++    let dear = spawn_rpc_sequence_server(vec![("eth_getTransactionCount", json!("0x7")), ("eth_gasPrice", json!("0x77359400"))]);
++    let cheap = spawn_rpc_sequence_server(vec![("eth_getTransactionCount", json!("0x7")), ("eth_gasPrice", json!("0x1"))]);
++    assert_eq!(error_code(prepare(&mut provider_with_two_sources(dear, cheap))), "sources_disagree");
++}
++
 +#[test]
 +fn an_app_gas_limit_keeps_the_data_from_every_endpoint() {
 +    // No eth_estimateGas in the sequence: asking for one would fail the test.
@@ -211,7 +280,7 @@ index b88d5c2c..badb0209 100644
  #[test]
  fn prepare_transaction_rejects_oversized_data_before_backend() {
      let mut provider = provider_with_rpc("http://127.0.0.1:9".to_string());
-@@ -1660,6 +1698,7 @@ fn prepare_transaction_rejects_oversized_data_before_backend() {
+@@ -1660,6 +1737,7 @@ fn prepare_transaction_rejects_oversized_data_before_backend() {
          to: "0x0000000000000000000000000000000000000002".to_string(),
          value: "0x0".to_string(),
          data: Some(oversized),
@@ -219,7 +288,7 @@ index b88d5c2c..badb0209 100644
      });
  
      assert_eq!(error_code(response), "invalid_data");
-@@ -5286,3 +5325,20 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
+@@ -5286,3 +5364,20 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
          other => panic!("expected pinned corroboration to succeed, got {other:?}"),
      }
  }
@@ -846,10 +915,10 @@ index 54f148d8..904e504f 100644
      if !accounts
          .accounts
 diff --git a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-index c6742ea3..33ed1f1b 100644
+index c6742ea3..7357feec 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-@@ -1602,6 +1602,462 @@ pub(super) async fn gateway_library_events_stream(
+@@ -1602,6 +1602,494 @@ pub(super) async fn gateway_library_events_stream(
      response
  }
  
@@ -865,9 +934,14 @@ index c6742ea3..33ed1f1b 100644
 +    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 +> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 +
++/// The topics each launch joined, with when it first did (a running count): the oldest launch
++/// is dropped first once there are too many, so no launch can reset another's.
 +static NEPTUNE_SWAP_JOINED: std::sync::Mutex<
-+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
++    std::collections::BTreeMap<String, (u64, std::collections::BTreeSet<String>)>,
 +> = std::sync::Mutex::new(std::collections::BTreeMap::new());
++static NEPTUNE_SWAP_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++/// Launches whose topics are kept.
++const NEPTUNE_SWAP_LAUNCHES_KEPT: usize = 4096;
 +
 +/// Local Neptune development fork: `neptune/prices` asks public price sources
 +/// (they see this computer's address), so the user approves it in Home first,
@@ -1197,8 +1271,9 @@ index c6742ea3..33ed1f1b 100644
 +
 +/// Local Neptune development fork: the `peer` request neptune-swap may make,
 +/// rebuilt from its body. Only its own topics (`neptune-swap`, or under
-+/// `neptune-swap/` or `neptune-swap-`), at most `NEPTUNE_SWAP_TOPICS_PER_LAUNCH`
-+/// joined per launch; the sender and receive cursor are the gateway's, derived
++/// `neptune-swap/`: a separator no app name holds), at most
++/// `NEPTUNE_SWAP_TOPICS_PER_LAUNCH` joined per launch, and a send, read or leave only on a
++/// topic the launch joined; the sender and receive cursor are the gateway's, derived
 +/// from the launch and the topic (never the launch id itself, which stays off
 +/// the network, and a different id on every topic), so the capsule cannot
 +/// speak or read as anyone else and its messages on different topics do not
@@ -1217,14 +1292,14 @@ index c6742ea3..33ed1f1b 100644
 +        let ours = topic == NEPTUNE_SWAP_TOPIC_PREFIX
 +            || topic
 +                .strip_prefix(NEPTUNE_SWAP_TOPIC_PREFIX)
-+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('-'));
++                .is_some_and(|rest| rest.starts_with('/'));
 +        let ok = ours
 +            && topic.len() <= 128
 +            && topic
 +                .bytes()
 +                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_./".contains(&b));
 +        ok.then(|| topic.to_string()).ok_or_else(|| {
-+            format!("topic must be {NEPTUNE_SWAP_TOPIC_PREFIX} or under {NEPTUNE_SWAP_TOPIC_PREFIX}/ or {NEPTUNE_SWAP_TOPIC_PREFIX}- (a-z, 0-9, -_./, at most 128)")
++            format!("topic must be {NEPTUNE_SWAP_TOPIC_PREFIX} or under {NEPTUNE_SWAP_TOPIC_PREFIX}/ (a-z, 0-9, -_./, at most 128)")
 +        })
 +    };
 +    let party = |topic: &str| {
@@ -1235,26 +1310,48 @@ index c6742ea3..33ed1f1b 100644
 +            )))[..16]
 +        )
 +    };
++    // Whether this launch joined `topic`: sends, reads and leaves only on such topics.
++    let joined_here = |topic: &str| -> Result<(), String> {
++        let joined = NEPTUNE_SWAP_JOINED
++            .lock()
++            .map_err(|_| "topic bookkeeping failed".to_string())?;
++        if joined.get(launch_id).is_some_and(|(_, topics)| topics.contains(topic)) {
++            Ok(())
++        } else {
++            Err(format!("join {topic} first"))
++        }
++    };
 +    Ok(match op {
 +        "gossip_join" | "gossip_leave" => {
 +            let topic = topic()?;
 +            let mut joined = NEPTUNE_SWAP_JOINED
 +                .lock()
 +                .map_err(|_| "topic bookkeeping failed".to_string())?;
-+            if joined.len() > 4096 {
-+                joined.clear();
-+            }
-+            let mine = joined.entry(launch_id.to_string()).or_default();
-+            if op == "gossip_join" {
-+                if !mine.contains(&topic) && mine.len() >= NEPTUNE_SWAP_TOPICS_PER_LAUNCH {
-+                    return Err(format!(
-+                        "at most {NEPTUNE_SWAP_TOPICS_PER_LAUNCH} topics at once; leave one first"
-+                    ));
-+                }
-+                mine.insert(topic.clone());
-+            } else {
++            if op == "gossip_leave" {
++                let Some((_, mine)) = joined.get_mut(launch_id).filter(|(_, t)| t.contains(&topic)) else {
++                    return Err(format!("{topic} was not joined"));
++                };
 +                mine.remove(&topic);
++                // The node's subscription stays while another launch still has the topic.
++                if joined.values().any(|(_, t)| t.contains(&topic)) {
++                    return Err(format!("{topic} is still in use"));
++                }
++                return Ok(serde_json::json!({ "op": op, "topic": topic }));
 +            }
++            if !joined.contains_key(launch_id) && joined.len() >= NEPTUNE_SWAP_LAUNCHES_KEPT {
++                // The launch that joined first goes, never all of them.
++                if let Some(oldest) = joined.iter().min_by_key(|(_, (n, _))| *n).map(|(k, _)| k.clone()) {
++                    joined.remove(&oldest);
++                }
++            }
++            let n = NEPTUNE_SWAP_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let (_, mine) = joined.entry(launch_id.to_string()).or_insert_with(|| (n, Default::default()));
++            if !mine.contains(&topic) && mine.len() >= NEPTUNE_SWAP_TOPICS_PER_LAUNCH {
++                return Err(format!(
++                    "at most {NEPTUNE_SWAP_TOPICS_PER_LAUNCH} topics at once; leave one first"
++                ));
++            }
++            mine.insert(topic.clone());
 +            serde_json::json!({ "op": op, "topic": topic })
 +        }
 +        "gossip_send" => {
@@ -1268,6 +1365,7 @@ index c6742ea3..33ed1f1b 100644
 +                ));
 +            }
 +            let topic = topic()?;
++            joined_here(&topic)?;
 +            // A tag per swap (lowercase hex) gives each swap its own sender id on the topic,
 +            // still made by the gateway: one launch's swaps do not share one.
 +            let tag = body.get("tag").and_then(serde_json::Value::as_str).unwrap_or_default();
@@ -1276,8 +1374,10 @@ index c6742ea3..33ed1f1b 100644
 +            }
 +            let sender_id = if tag.is_empty() { party(&topic) } else { party(&format!("{topic}#{tag}")) };
 +            let mut own = NEPTUNE_SWAP_OWN_IDS.lock().map_err(|_| "sender bookkeeping failed".to_string())?;
-+            if own.len() > 4096 {
-+                own.clear();
++            // Kept for the launches whose topics are kept (never cleared all at once).
++            if !own.contains_key(launch_id) && own.len() >= NEPTUNE_SWAP_LAUNCHES_KEPT {
++                let joined = NEPTUNE_SWAP_JOINED.lock().map_err(|_| "topic bookkeeping failed".to_string())?;
++                own.retain(|launch, _| joined.contains_key(launch));
 +            }
 +            let ids = own.entry(launch_id.to_string()).or_default();
 +            if ids.len() < 256 {
@@ -1295,6 +1395,7 @@ index c6742ea3..33ed1f1b 100644
 +                .unwrap_or(50)
 +                .clamp(1, 50);
 +            let topic = topic()?;
++            joined_here(&topic)?;
 +            let party = party(&topic);
 +            let own: Vec<String> = NEPTUNE_SWAP_OWN_IDS
 +                .lock()
@@ -1312,7 +1413,7 @@ index c6742ea3..33ed1f1b 100644
  pub(super) async fn gateway_provider_proxy(
      State(state): State<GatewayState>,
      Path((scheme, op)): Path<(String, String)>,
-@@ -1702,6 +2158,40 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1702,6 +2190,40 @@ pub(super) async fn gateway_provider_proxy(
                      .into_response()
              }
          },
@@ -1353,7 +1454,7 @@ index c6742ea3..33ed1f1b 100644
          _ => return (StatusCode::NOT_FOUND, "Gateway provider not found").into_response(),
      };
      let required = match require_home_launch_token_binding(&state.data_dir, &headers, allowed_apps)
-@@ -1727,6 +2217,12 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1727,6 +2249,12 @@ pub(super) async fn gateway_provider_proxy(
      /* The verified capsule behind the launch token: model runs are bound and
      audited to it, never to a fixed name. */
      let launch_capsule_id = required.launch_context.executable_actor.clone();
@@ -1366,7 +1467,7 @@ index c6742ea3..33ed1f1b 100644
      if scheme == "net" && matches!(op.as_str(), "http" | "connect" | "resolve" | "stream") {
          return (
              StatusCode::GONE,
-@@ -1757,6 +2253,15 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1757,6 +2285,15 @@ pub(super) async fn gateway_provider_proxy(
              Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
          }
      };
@@ -1382,7 +1483,7 @@ index c6742ea3..33ed1f1b 100644
      if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
          return (
              StatusCode::BAD_REQUEST,
-@@ -1839,6 +2344,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1839,6 +2376,11 @@ pub(super) async fn gateway_provider_proxy(
                  }
              }
          }
@@ -1394,7 +1495,7 @@ index c6742ea3..33ed1f1b 100644
      } else {
          request["op"] = serde_json::Value::String(op.clone());
      }
-@@ -2474,6 +2984,7 @@ fn runtime_custody_purchase_transaction_request(
+@@ -2474,6 +3016,7 @@ fn runtime_custody_purchase_transaction_request(
          to: stage.to.clone(),
          value: stage.value.clone(),
          data: stage.data.clone(),
@@ -1402,7 +1503,7 @@ index c6742ea3..33ed1f1b 100644
          approval_reason: "Buy protected content access".to_string(),
          metadata: serde_json::json!({
              "product_operation": format!("protected_content_purchase_{}", stage.stage),
-@@ -2997,6 +3508,7 @@ fn runtime_custody_creator_operator_approval_request(
+@@ -2997,6 +3540,7 @@ fn runtime_custody_creator_operator_approval_request(
          to: operative.to_string(),
          value: "0x0".to_string(),
          data,
@@ -1410,7 +1511,7 @@ index c6742ea3..33ed1f1b 100644
          approval_reason: "Allow the marketplace gateway to deliver sold copies".to_string(),
          metadata: serde_json::json!({
              "product_operation": "protected_content_creator_operator_approval",
-@@ -3259,6 +3771,7 @@ fn runtime_custody_creator_transaction_request(
+@@ -3259,6 +3803,7 @@ fn runtime_custody_creator_transaction_request(
          to: chain_plan.to.clone(),
          value: chain_plan.value.clone(),
          data: chain_plan.data.clone(),
@@ -1418,7 +1519,7 @@ index c6742ea3..33ed1f1b 100644
          approval_reason: "Create protected-content creator listing".to_string(),
          metadata: serde_json::json!({
              "product_operation": "protected_content_creator_mint",
-@@ -4647,3 +5160,185 @@ mod tests {
+@@ -4647,3 +5192,209 @@ mod tests {
          }
      }
  }
@@ -1431,8 +1532,8 @@ index c6742ea3..33ed1f1b 100644
 +    #[test]
 +    fn only_its_own_topics() {
 +        assert!(req("gossip_join", &json!({"topic": "neptune-swap/test"}), "s").is_ok());
-+        assert!(req("gossip_join", &json!({"topic": "neptune-swap-dev-0a"}), "s").is_ok());
 +        for topic in [
++            "neptune-swap-dev-0a",
 +            "chat",
 +            "home-services-requests",
 +            "neptune-swapX",
@@ -1474,6 +1575,10 @@ index c6742ea3..33ed1f1b 100644
 +            "already joined"
 +        );
 +        assert!(req("gossip_leave", &json!({"topic": "neptune-swap/t0"}), "many").is_ok());
++        assert!(
++            req("gossip_leave", &json!({"topic": "neptune-swap/t0"}), "many").is_err(),
++            "no longer joined"
++        );
 +        assert!(req(
 +            "gossip_join",
 +            &json!({"topic": "neptune-swap/one-more"}),
@@ -1489,7 +1594,26 @@ index c6742ea3..33ed1f1b 100644
 +    }
 +
 +    #[test]
++    fn sends_reads_and_leaves_only_on_topics_the_launch_joined() {
++        let send = json!({"topic": "neptune-swap/j", "message": "x"});
++        let recv = json!({"topic": "neptune-swap/j"});
++        assert!(req("gossip_send", &send, "joiner").is_err(), "not joined yet");
++        assert!(req("gossip_recv", &recv, "joiner").is_err(), "not joined yet");
++        assert!(req("gossip_join", &recv, "joiner").is_ok());
++        assert!(req("gossip_join", &recv, "second").is_ok());
++        assert!(req("gossip_send", &send, "joiner").is_ok());
++        assert!(req("gossip_recv", &recv, "joiner").is_ok());
++        assert!(req("gossip_leave", &recv, "stranger").is_err(), "a leave by one that never joined");
++        assert!(req("gossip_leave", &recv, "joiner").is_err(), "another launch still has the topic");
++        assert!(req("gossip_send", &send, "joiner").is_err(), "left");
++        assert!(req("gossip_leave", &recv, "second").is_ok(), "the last one leaves the node");
++    }
++
++    #[test]
 +    fn the_gateway_picks_sender_and_cursor_from_the_session() {
++        for (topic, launch) in [("neptune-swap", "session-a"), ("neptune-swap", "session-b"), ("neptune-swap/offers/main", "session-a")] {
++            req("gossip_join", &json!({ "topic": topic }), launch).unwrap();
++        }
 +        let sent = req(
 +            "gossip_send",
 +            &json!({"topic": "neptune-swap", "message": "x", "sender_id": "solver", "signature": "s", "ts": 1}),
@@ -1532,6 +1656,7 @@ index c6742ea3..33ed1f1b 100644
 +
 +    #[test]
 +    fn messages_are_bounded() {
++        req("gossip_join", &json!({"topic": "neptune-swap"}), "s").unwrap();
 +        let big = "a".repeat(64 * 1024 + 1);
 +        assert!(req(
 +            "gossip_send",
