@@ -515,7 +515,8 @@ async fn withdraw(weak: Weak<AppWindow>, state: Shared, row: usize) {
     let Some(network_id) = network(&app) else { return };
     drop(app);
     let Some(offer) = state.borrow().mine.get(row).cloned() else { return };
-    let last = Offer { withdrawn: true, expires_at: runtime::now_secs() + 120, ..offer.clone() };
+    // Heard as long as the offer itself could have been: a board that kept it hears its end.
+    let last = Offer { withdrawn: true, expires_at: offer.expires_at.max(runtime::now_secs() + 120), ..offer.clone() };
     let sent = send(&state, &network_id, &last).await;
     let Some(app) = weak.upgrade() else { return };
     match sent {
@@ -535,7 +536,7 @@ fn show_mine(app: &AppWindow, state: &Shared) {
         .mine
         .iter()
         .map(|o| {
-            let (title, detail) = offers::describe(&offers::Listed { offer: o.clone(), solver: s.did.clone() }, now);
+            let (title, detail) = offers::describe(&offers::Listed { offer: o.clone(), solver: s.did.clone(), arrived: now }, now);
             AddressRow { title: title.into(), detail: detail.into(), current: true }
         })
         .collect();
@@ -549,7 +550,7 @@ pub fn demo(app: &AppWindow, state: &str) {
     let now = runtime::now_secs();
     let sample = |gives_npt: bool, other: &'static str, price: &'static str, min: &'static str, max: &'static str, solver: &str| {
         let form = SolverForm { gives_npt, other, price, min_npt: min, max_npt: max, ttl_secs: 1500 };
-        offers::Listed { offer: offers::offer_from(&form, crate::intent::random_id(), now).expect("sample offer"), solver: solver.into() }
+        offers::Listed { offer: offers::offer_from(&form, crate::intent::random_id(), now).expect("sample offer"), solver: solver.into(), arrived: now }
     };
     let row = |l: &offers::Listed, current: bool| {
         let (title, detail) = offers::describe(l, now);

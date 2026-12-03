@@ -18,6 +18,9 @@ pub const TOTAL: usize = 200;
 pub struct Listed {
     pub offer: Offer,
     pub solver: String,
+    /// When this board first heard it: room is made by arrival, never by an expiry a flooder
+    /// can choose.
+    pub arrived: u64,
 }
 
 #[derive(Default)]
@@ -52,6 +55,14 @@ impl Board {
         let solver = decoded.signer.to_string();
         let key = (solver.clone(), decoded.body.id.clone());
         if decoded.body.withdrawn {
+            // A withdrawal is kept, and counts against its trader's room: offers withdrawn
+            // in bulk cannot fill the board's memory.
+            if !self.withdrawn.contains_key(&key) && self.offers.get(&key).is_none() {
+                let held = self.withdrawn.keys().chain(self.offers.keys()).filter(|(s, _)| *s == solver).count();
+                if held >= PER_SOLVER || self.withdrawn.len() >= TOTAL {
+                    return Err("this trader has enough offers listed".into());
+                }
+            }
             self.offers.remove(&key);
             self.withdrawn.insert(key, now + MAX_TTL_SECS);
             return Ok(());
@@ -70,7 +81,7 @@ impl Board {
                 return Ok(()); // an older copy
             }
         } else {
-            let mine = self.offers.keys().filter(|(s, _)| *s == solver).count();
+            let mine = self.offers.keys().chain(self.withdrawn.keys()).filter(|(s, _)| *s == solver).count();
             if mine >= PER_SOLVER {
                 return Err("this trader has enough offers listed".into());
             }
@@ -78,9 +89,9 @@ impl Board {
                 self.prune(now);
             }
             if self.offers.len() >= TOTAL {
-                // Make room: the untrusted offer that ends soonest goes. A trusted solver's
-                // offer is never pushed out; when only those are left, a new untrusted one waits.
-                let evict = self.offers.iter().filter(|(k, _)| !self.trusted.contains(&k.0)).min_by_key(|(_, l)| l.offer.expires_at).map(|(k, _)| k.clone());
+                // Make room: the untrusted offer heard first goes. A trusted solver's offer is
+                // never pushed out; when only those are left, a new untrusted one waits.
+                let evict = self.offers.iter().filter(|(k, _)| !self.trusted.contains(&k.0)).min_by_key(|(_, l)| l.arrived).map(|(k, _)| k.clone());
                 match evict {
                     Some(k) => {
                         self.offers.remove(&k);
@@ -89,7 +100,8 @@ impl Board {
                 }
             }
         }
-        self.offers.insert(key, Listed { offer: decoded.body, solver });
+        let arrived = self.offers.get(&key).map_or(now, |l| l.arrived);
+        self.offers.insert(key, Listed { offer: decoded.body, solver, arrived });
         Ok(())
     }
 
@@ -312,7 +324,7 @@ mod tests {
         assert_eq!(fmt(0.000123456789), "0.000123457");
         let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
         assert_eq!(short_did(did), "haXgBZDv…EGta2doK");
-        let l = Listed { offer: offer_from(&form(true), "0".repeat(32), NOW).unwrap(), solver: did.into() };
+        let l = Listed { offer: offer_from(&form(true), "0".repeat(32), NOW).unwrap(), solver: did.into(), arrived: NOW };
         let (title, detail) = describe(&l, NOW);
         assert_eq!(title, "Sells NPT · 1 NPT = 0.15 USDC");
         assert_eq!(detail, "10–10,000 NPT · haXgBZDv…EGta2doK · 30 min");
@@ -419,5 +431,21 @@ mod tests {
         let rows = board.matching(&usdc(), &npt(), NOW);
         assert_eq!(rows[0].solver, solver, "listed first, even against better rates");
         assert!(board.is_trusted(&solver));
+    }
+
+    #[test]
+    fn withdrawals_count_against_a_trader_and_room_is_made_by_arrival() {
+        let mut board = Board::default();
+        // A trader that withdraws offers it never listed fills only its own room.
+        for n in 0..PER_SOLVER {
+            let gone = Offer { withdrawn: true, ..offer_from(&form(true), format!("{n:032x}"), NOW).unwrap() };
+            board.ingest(&published(&gone, 1), NOW, Net::Main).unwrap();
+        }
+        let one_more = Offer { withdrawn: true, ..offer_from(&form(true), "f".repeat(32), NOW).unwrap() };
+        assert!(board.ingest(&published(&one_more, 1), NOW, Net::Main).is_err());
+        let listed = offer_from(&form(true), "e".repeat(32), NOW).unwrap();
+        assert!(board.ingest(&published(&listed, 1), NOW, Net::Main).is_err(), "its room is used up");
+        assert!(board.ingest(&published(&listed, 2), NOW, Net::Main).is_ok(), "another trader's is not");
+        assert_eq!(board.offers.values().next().map(|l| l.arrived), Some(NOW));
     }
 }

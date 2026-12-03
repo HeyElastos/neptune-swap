@@ -21,6 +21,11 @@ impl DidKey {
 
     pub fn parse(did: &str) -> Result<Self, Error> {
         let encoded = did.strip_prefix(PREFIX).ok_or(Error::Did("not a base58btc did:key"))?;
+        // An Ed25519 did:key is 48 base58 characters: anything much longer is refused before
+        // the (quadratic) decode runs.
+        if encoded.len() > 64 {
+            return Err(Error::Did("too long for a did:key"));
+        }
         let bytes = bs58::decode(encoded).into_vec().map_err(|_| Error::Did("bad base58"))?;
         let key = bytes.strip_prefix(&ED25519_PUB).ok_or(Error::Did("not an Ed25519 key"))?;
         let key: [u8; 32] = key.try_into().map_err(|_| Error::Did("wrong key length"))?;

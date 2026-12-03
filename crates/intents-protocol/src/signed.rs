@@ -17,7 +17,7 @@ pub enum Net {
 
 impl Net {
     /// Domain separation: a signature over these bytes means nothing elsewhere.
-    fn domain(self) -> &'static [u8] {
+    pub(crate) fn domain(self) -> &'static [u8] {
         match self {
             Net::Main => b"neptune-intents/v2/main\n",
             Net::Test => b"neptune-intents/v2/test\n",
@@ -88,6 +88,12 @@ pub fn decode<T: Message>(bytes: &[u8], now: u64, net: Net) -> Result<Decoded<T>
         return Err(Error::Malformed("body is not canonical JSON".into()));
     }
     let body: T = serde_json::from_value(value).map_err(malformed)?;
+    // One byte form per body: what the body parses to must write back to exactly these bytes
+    // (an explicit null where a field is left out would give a second digest).
+    let again = serde_json::to_value(&body).map_err(malformed)?;
+    if to_canonical_bytes(&again)? != envelope.body.as_bytes() {
+        return Err(Error::Malformed("body is not in its one canonical form".into()));
+    }
     body.validate(now)?;
     let digest = Sha256::digest(&signed).iter().map(|b| format!("{b:02x}")).collect();
     Ok(Decoded { body, signer, digest })

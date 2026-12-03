@@ -395,3 +395,24 @@ fn a_claim_pays_more_as_its_deadline_nears() {
     assert_eq!(crate::npt_claim_fee(0, h / 2), "0.5");
     assert_eq!(crate::npt_claim_fee(5 * h, h), "0.5", "past it: the most");
 }
+
+#[test]
+fn one_body_has_one_byte_form_and_a_long_signer_is_refused_early() {
+    let intent = intent_for_npt();
+    let quote = quote_for(&intent);
+    let accept = accept_for(&intent, &quote);
+    // The same accept with an explicit null for the hash lock it leaves out.
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let mut value = serde_json::to_value(&accept).unwrap();
+    value["hash_lock"] = serde_json::Value::Null;
+    let body = String::from_utf8(crate::canonical::to_canonical_bytes(&value).unwrap()).unwrap();
+    let signer = DidKey::new(key.verifying_key()).to_string();
+    let signed = [Net::Test.domain(), b"accept", b"\n", signer.as_bytes(), b"\n", body.as_bytes()].concat();
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.sign(&signed).to_bytes());
+    let envelope = serde_json::json!({ "kind": "accept", "signer": signer, "body": body, "sig": sig });
+    let err = decode::<Accept>(envelope.to_string().as_bytes(), NOW, Net::Test).err().unwrap();
+    assert!(err.to_string().contains("one canonical form"), "{err}");
+    assert!(DidKey::parse(&format!("did:key:z{}", "1".repeat(5000))).is_err());
+}
