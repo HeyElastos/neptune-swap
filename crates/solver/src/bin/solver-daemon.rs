@@ -220,10 +220,13 @@ fn main() -> Result<()> {
         order.sort_by_key(|d| !d.settles_funds());
         for deal in order {
             match deal.poll(&key, net, &chains) {
-                Ok(Some(bytes)) => match &carrier {
-                    Some(carrier) => send_to(carrier, deals_topic, &deal.user, &bytes),
-                    None => outbox.push((deal.user.clone(), bytes)),
-                },
+                Ok(Some(bytes)) => {
+                    deal.last_sent = Some(evm_htlc::hex(&bytes));
+                    match &carrier {
+                        Some(carrier) => send_to(carrier, deals_topic, &deal.user, &bytes),
+                        None => outbox.push((deal.user.clone(), bytes)),
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => deal.line = format!("{e:#}"),
             }
@@ -302,6 +305,25 @@ fn send_to(carrier: &Carrier, topic: &str, to: &str, bytes: &[u8]) {
 
 /// One opened message: a new intent, or the next message of a deal.
 #[allow(clippy::too_many_arguments)]
+/// Sends a deal's answer and keeps it as its last message. A message the deal cannot take
+/// (mostly the user's repeat of one it took: ours was lost) gets the last message again.
+fn answered(carrier: &Carrier, topic: &str, deal: &mut Deal, answer: anyhow::Result<Option<Vec<u8>>>) -> anyhow::Result<()> {
+    match answer {
+        Ok(Some(bytes)) => {
+            deal.last_sent = Some(evm_htlc::hex(&bytes));
+            send_to(carrier, topic, &deal.user.clone(), &bytes);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(e) => {
+            if let Some(bytes) = deal.last_sent.as_deref().and_then(evm_htlc::parse_hex) {
+                send_to(carrier, topic, &deal.user.clone(), &bytes);
+            }
+            Err(e)
+        }
+    }
+}
+
 fn handle(
     plain: &[u8],
     key: &SigningKey,
@@ -348,22 +370,18 @@ fn handle(
         let others: u128 = deals.values().filter(|d| d.user != user).map(Deal::npt_exposure).sum();
         let deal = deals.values_mut().find(|d| d.user == user).context("an accept for no deal")?;
         anyhow::ensure!(others + deal.npt_at_stake() <= NPT_EXPOSURE_MAX, "NPT tied up in open deals is at its cap; not taking this accept");
-        if let Some(bytes) = deal.on_accept(accept, key, net, chains)? {
-            send_to(carrier, topic, &deal.user.clone(), &bytes);
-        }
-        return Ok(());
+        let answer = deal.on_accept(accept, key, net, chains);
+        return answered(carrier, topic, deal, answer);
     }
     if let Ok(locked) = decode::<NptLocked>(plain, now, net) {
         let deal = deals.values_mut().find(|d| d.user == locked.signer.to_string()).context("an NPT lock for no deal")?;
-        if let Some(bytes) = deal.on_npt_locked(locked, key, net, chains)? {
-            send_to(carrier, topic, &deal.user.clone(), &bytes);
-        }
-        return Ok(());
+        let answer = deal.on_npt_locked(locked, key, net, chains);
+        return answered(carrier, topic, deal, answer);
     }
     if let Ok(locked) = decode::<EvmLocked>(plain, now, net) {
         let deal = deals.values_mut().find(|d| d.user == locked.signer.to_string()).context("an EVM lock for no deal")?;
-        deal.on_evm_locked(locked)?;
-        return Ok(());
+        let answer = deal.on_evm_locked(locked).map(|()| None);
+        return answered(carrier, topic, deal, answer);
     }
     anyhow::bail!("not a message this solver takes")
 }

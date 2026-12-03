@@ -31,6 +31,9 @@ use crate::neptune::{npt_text, Provider};
 const QUOTE_SECS: u64 = 300;
 /// Time quoted on top of the least EVM lock time for the user's Wallet approval.
 const APPROVAL_SLACK_SECS: u64 = 30 * 60;
+/// Added to the Neptune lock time a quote offers: the protocol's least leaves under two hours
+/// for the six Neptune blocks a claim needs, and blocks can come slowly.
+const NEPTUNE_SPARE_SECS: u64 = 3600;
 /// How long our EVM claim is given to land before it is sent again.
 const CLAIM_RESEND_SECS: u64 = 10 * 60;
 
@@ -105,6 +108,10 @@ pub struct Deal {
     evm_refund_sent: Option<u64>,
     #[serde(default)]
     absent_since: Option<u64>,
+    /// The last message this deal sent the user (hex): sent again when the user repeats
+    /// its own, which says ours was lost.
+    #[serde(default)]
+    pub last_sent: Option<String>,
     pub line: String,
 }
 
@@ -169,7 +176,8 @@ impl Deal {
             intent: intent.digest.clone(),
             want_amount: deliver,
             other_lock_secs,
-            neptune_lock_secs: other_lock_secs + other.gap_secs() + NEPTUNE_SETTLE_SECS,
+            // A spare hour above the protocol's least: six Neptune blocks can come slowly.
+            neptune_lock_secs: other_lock_secs + other.gap_secs() + NEPTUNE_SETTLE_SECS + NEPTUNE_SPARE_SECS,
             hash_lock,
             claim_key,
             refund_key,
@@ -202,6 +210,7 @@ impl Deal {
             claim_tx: None,
             evm_refund_sent: None,
             absent_since: None,
+            last_sent: None,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -859,6 +868,7 @@ mod tests {
             claim_tx: None,
             evm_refund_sent: None,
             absent_since: None,
+            last_sent: None,
             line: "EVM locked".into(),
         }
     }

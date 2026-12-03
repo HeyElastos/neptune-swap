@@ -36,6 +36,11 @@ const CLOCK_SLACK_SECS: u64 = 600;
 /// asked for only while it could still land safely after an approval this late.
 pub const APPROVAL_SECS: u64 = 600;
 
+/// The longest this app lets a quote lock the user's NPT, and its Base coins: far above what an
+/// honest quote needs (about 8.5 and 2.5 hours), far below the protocol's 48.
+pub const MAX_NPT_LOCK_SECS: u64 = 12 * 3600;
+pub const MAX_OTHER_LOCK_SECS: u64 = 6 * 3600;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
@@ -286,9 +291,16 @@ impl Swap {
             return Err("a quote from someone else than the trader asked".into());
         }
         quote.body.answers(&self.intent).map_err(|e| e.to_string())?;
+        // How long the user's own coins may stay locked if the trade does not complete: never
+        // longer than this app allows, whatever the protocol's limit.
+        let held = if self.gives_npt { quote.body.neptune_lock_secs } else { quote.body.other_lock_secs };
+        let most = if self.gives_npt { MAX_NPT_LOCK_SECS } else { MAX_OTHER_LOCK_SECS };
+        if held > most {
+            return Err(format!("The trader's quote would lock your coins for {} hours; this app allows {} at most.", held.div_ceil(3600), most / 3600));
+        }
         self.quote = Some(quote);
         self.step = Step::Quoted;
-        self.line = "Quote received and checked.".into();
+        self.line = format!("Quote received and checked. If the trade does not complete, your coins come back within {} hours.", held.div_ceil(3600));
         Ok(())
     }
 
@@ -1129,5 +1141,24 @@ mod tests {
         assert!(swap.open(&sealed).is_some());
         let other_swap = Swap { key: hex_seed(&[1; 32]), ..other };
         assert!(other_swap.open(&sealed).is_none());
+    }
+
+    #[test]
+    fn a_quote_that_would_hold_the_coins_too_long_is_refused() {
+        for gives_npt in [true, false] {
+            let mut swap = started(gives_npt);
+            let hash_lock = (!gives_npt).then(|| "ab".repeat(32));
+            let mut quote = quote_for(&swap, hash_lock.clone());
+            if gives_npt {
+                quote.neptune_lock_secs = MAX_NPT_LOCK_SECS + 1;
+            } else {
+                quote.other_lock_secs = MAX_OTHER_LOCK_SECS + 1;
+                quote.neptune_lock_secs = MAX_OTHER_LOCK_SECS + 6 * H;
+            }
+            assert!(swap.on_quote(&solver_says(&quote, &swap), NOW).unwrap_err().contains("allows"), "gives NPT: {gives_npt}");
+            assert_eq!(swap.step, Step::Asked);
+            swap.on_quote(&solver_says(&quote_for(&swap, hash_lock), &swap), NOW).unwrap();
+            assert!(swap.line.contains("come back within"), "{}", swap.line);
+        }
     }
 }

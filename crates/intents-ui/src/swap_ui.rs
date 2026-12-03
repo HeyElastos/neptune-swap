@@ -47,12 +47,14 @@ struct Ctx {
     /// Swaps known only from the chain (after a restore), and whether their loop runs.
     recovered: Vec<Recovered>,
     recovering: bool,
+    /// A Send is being handled: a second press makes no second swap of the same review.
+    sending: bool,
 }
 
 type Shared = Rc<RefCell<Ctx>>;
 
 pub fn wire(app: &AppWindow, token: Option<String>, account: Rc<RefCell<Option<Account>>>) {
-    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![], resumed: None, recovered: vec![], recovering: false }));
+    let state: Shared = Rc::new(RefCell::new(Ctx { token, account, swaps: vec![], running: false, trouble: None, history: vec![], resumed: None, recovered: vec![], recovering: false, sending: false }));
     {
         let (weak, state) = (app.as_weak(), state.clone());
         app.on_send_swap(move || crate::spawn(send(weak.clone(), state.clone())));
@@ -95,6 +97,17 @@ fn deals_topic(main_net: bool) -> &'static str {
 }
 
 async fn send(weak: Weak<AppWindow>, state: Shared) {
+    // Marked before anything waits, cleared however this ends.
+    if std::mem::replace(&mut state.borrow_mut().sending, true) {
+        return;
+    }
+    struct Sending(Shared);
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            self.0.borrow_mut().sending = false;
+        }
+    }
+    let _sending = Sending(state.clone());
     let Some(app) = weak.upgrade() else { return };
     let token = state.borrow().token.clone();
     let account = state.borrow().account.borrow().clone();
@@ -537,7 +550,10 @@ async fn step(
                 swap.height_at_accept = provider("status", network, json!({}), token).await.ok().and_then(|s| s["height"].as_u64());
             }
             let sealed = swap.accept(&claim_lock, index, key["note_key"].as_str(), prepared_ref, &account.address, now)?;
-            tell(token, swap, &sealed, now).await?;
+            // Kept, with the message to send again, before the accept leaves: it commits.
+            swap.sent(&sealed, now);
+            save(token, network, swap).await?;
+            deliver(token, swap.main_net, &sealed).await?;
         }
         Step::Accepted => {
             if swap.quote_expired(now) {
@@ -717,12 +733,27 @@ async fn step(
             let account = account_for(state, swap)?;
             // Where to look for the solver's claim from, kept before the lock goes out.
             swap.watch_from(evm_leg::latest_block(ns, token).await?);
+            save(token, network, swap).await?;
+            // A token's approval first: declined, nothing is locked and it is asked again.
+            let txs = swap.evm_lock_txs()?;
+            let (lock, approvals) = txs.split_last().ok_or("no lock to send")?;
+            for tx in approvals {
+                evm_leg::send(ns, &account, tx, token, &waiting).await?;
+            }
+            // Marked as sent once the lock itself is broadcast (or may be): a lock asked again
+            // is the same lock (its id follows from its terms), which the contract takes once.
+            let hash = match evm_leg::broadcast(ns, &account, lock, token, &waiting, None).await {
+                Ok(hash) => hash,
+                Err(evm_leg::SendError::NotSent(e)) => return Err(e),
+                Err(evm_leg::SendError::Unknown(e)) => {
+                    swap.lock_broadcast = true;
+                    save(token, network, swap).await?;
+                    return Err(e);
+                }
+            };
             swap.lock_broadcast = true;
             save(token, network, swap).await?;
-            let mut block = 0;
-            for tx in swap.evm_lock_txs()? {
-                block = evm_leg::send(ns, &account, &tx, token, &waiting).await?.block;
-            }
+            let block = evm_leg::wait_mined(ns, &hash, &lock.what, token, &waiting).await?.block;
             let sealed = swap.evm_lock_sent(block, now)?;
             tell(token, swap, &sealed, now).await?;
         }
