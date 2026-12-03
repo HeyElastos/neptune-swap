@@ -71,9 +71,15 @@ pub fn keccak(bytes: &[u8]) -> Word {
 /// Blocks per `eth_getLogs` call: public RPCs cap the range.
 pub const LOG_PAGE: u64 = 2_000;
 
-/// The block ranges from `from` to `latest`, `LOG_PAGE` at a time.
+/// The most blocks one search covers, ending at the latest: about 23 days of Base blocks, far
+/// more than a swap lasts. A `latest` an endpoint overstates cannot make a search unbounded.
+pub const MAX_LOG_SPAN: u64 = 1_000_000;
+
+/// The block ranges from `from` to `latest`, `LOG_PAGE` at a time, over at most the last
+/// `MAX_LOG_SPAN` blocks.
 pub fn log_pages(from: u64, latest: u64) -> Vec<(u64, u64)> {
-    (from..=latest).step_by(LOG_PAGE as usize).map(|start| (start, latest.min(start + LOG_PAGE - 1))).collect()
+    let from = from.max(latest.saturating_sub(MAX_LOG_SPAN - 1));
+    (from..=latest).step_by(LOG_PAGE as usize).map(|start| (start, latest.min(start.saturating_add(LOG_PAGE - 1)))).collect()
 }
 
 fn selector(signature: &str) -> [u8; 4] {
@@ -370,6 +376,15 @@ mod tests {
         assert!(decode_lock(&ret).is_none(), "a bool is 0 or 1");
         assert!(decode_lock(&ret[..32]).is_none());
         assert_eq!(hex(&locks(&[0; 32])[..4]), "0xed5e8437"); // cast sig "locks(bytes32)"
+    }
+
+    #[test]
+    fn a_search_is_bounded_whatever_the_endpoint_says() {
+        assert_eq!(log_pages(10, 4_009), vec![(10, 2_009), (2_010, 4_009)]);
+        assert!(log_pages(5, 4).is_empty());
+        let far = log_pages(0, u64::MAX);
+        assert_eq!(far.len() as u64, MAX_LOG_SPAN.div_ceil(LOG_PAGE), "at most the last span");
+        assert_eq!(far.last().unwrap().1, u64::MAX);
     }
 
     #[test]

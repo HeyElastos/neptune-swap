@@ -72,7 +72,14 @@ pub struct Legacy {
 /// A JSON-RPC connection to an EVM node.
 pub struct Node {
     url: String,
+    /// The highest block number and block time seen, and when: a later answer may move ahead
+    /// of them only as far as the time since allows.
+    seen: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
 }
+
+/// Blocks and seconds an answer may move ahead of the last one seen, on top of one a second
+/// (Base makes one every 2 s).
+const AHEAD_SLACK: u64 = 3_600;
 
 impl Node {
     /// A node on this machine (http://127.0.0.1 or localhost).
@@ -81,7 +88,7 @@ impl Node {
             url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"),
             "the EVM node must be on this machine"
         );
-        Ok(Self { url: url.to_string() })
+        Ok(Self { url: url.to_string(), seen: Default::default() })
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -111,6 +118,7 @@ impl Node {
         let n = quantity(&self.call("eth_blockNumber", json!([]))?)?;
         // Far above any chain's height: a number past it is the endpoint's error, refused.
         anyhow::ensure!(n < 1 << 40, "the endpoint gave an implausible block number");
+        self.plausible(Some(n as u64), None)?;
         Ok(n as u64)
     }
 
@@ -119,7 +127,27 @@ impl Node {
         let block = self.call("eth_getBlockByNumber", json!(["latest", false]))?;
         let t = quantity(&block["timestamp"])?;
         anyhow::ensure!(t < 1 << 40, "the endpoint gave an implausible block time");
+        self.plausible(None, Some(t as u64))?;
         Ok(t as u64)
+    }
+
+    /// Refuses a block number or time further ahead of the last seen than the time since
+    /// allows (an endpoint's error, or a lie that would stretch a search or move a deadline),
+    /// and keeps the highest seen.
+    fn plausible(&self, block: Option<u64>, time: Option<u64>) -> Result<()> {
+        let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("the endpoint's record is poisoned"))?;
+        if let Some((last_block, last_time, at)) = *seen {
+            let room = at.elapsed().as_secs().saturating_add(AHEAD_SLACK);
+            // Each against its own last value, once one was seen.
+            anyhow::ensure!(block.is_none_or(|b| last_block == 0 || b <= last_block.saturating_add(room)), "the endpoint's block number jumped implausibly far ahead");
+            anyhow::ensure!(time.is_none_or(|t| last_time == 0 || t <= last_time.saturating_add(room)), "the endpoint's block time jumped implausibly far ahead");
+        }
+        let (last_block, last_time) = seen.map_or((0, 0), |(b, t, _)| (b, t));
+        let (block, time) = (block.unwrap_or(0).max(last_block), time.unwrap_or(0).max(last_time));
+        if seen.is_none_or(|(b, t, _)| block > b || time > t) {
+            *seen = Some((block, time, std::time::Instant::now()));
+        }
+        Ok(())
     }
 
     /// Signs and sends a call; returns the transaction hash after the receipt
@@ -324,6 +352,18 @@ fn max_gas_price() -> u128 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_endpoint_cannot_jump_far_ahead_of_what_it_said() {
+        let node = super::Node::local("http://127.0.0.1:1").unwrap();
+        node.plausible(Some(1_000), None).unwrap();
+        node.plausible(None, Some(1_800_000_000)).unwrap();
+        node.plausible(Some(1_000 + super::AHEAD_SLACK), Some(1_800_000_000 + super::AHEAD_SLACK)).unwrap();
+        assert!(node.plausible(Some(1_000 + 3 * super::AHEAD_SLACK), None).is_err(), "a block number far ahead");
+        assert!(node.plausible(None, Some(1_800_000_000 + 3 * super::AHEAD_SLACK)).is_err(), "a block time far ahead");
+        node.plausible(Some(5), Some(5)).unwrap();
+    }
+
     use super::*;
 
     // anvil's documented account 0 and its address.

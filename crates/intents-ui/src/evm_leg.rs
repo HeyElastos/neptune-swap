@@ -172,7 +172,41 @@ pub fn quantity(v: &Value) -> Option<u64> {
 
 /// The chain's latest block number.
 pub async fn latest_block(namespace: &str, token: &str) -> Result<u64, String> {
-    quantity(&read(namespace, "eth_blockNumber", json!([]), token).await?).ok_or("Chain read: no height".into())
+    let n = quantity(&read(namespace, "eth_blockNumber", json!([]), token).await?).ok_or("Chain read: no height")?;
+    plausible(namespace, Some(n), None, runtime::now_secs())?;
+    Ok(n)
+}
+
+/// Blocks and seconds a source's answer may move ahead of the last one it gave, on top of one
+/// a second (Base makes one every 2 s).
+const AHEAD_SLACK: u64 = 3_600;
+
+thread_local! {
+    /// Per source: the highest block number and chain time seen, and when (this computer's
+    /// clock, seconds).
+    static SEEN: std::cell::RefCell<std::collections::HashMap<String, (u64, u64, u64)>> = Default::default();
+}
+
+/// Refuses a block number or chain time past the type's range, or further ahead of what the
+/// same source said before than the time since allows (an error, or a lie that would stretch a
+/// search or move a deadline); keeps the highest seen.
+fn plausible(namespace: &str, block: Option<u64>, time: Option<u64>, now: u64) -> Result<(), String> {
+    if block.is_some_and(|b| b >= 1 << 40) || time.is_some_and(|t| t >= 1 << 40) {
+        return Err("Chain read: an implausible number from the source.".into());
+    }
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let (last_block, last_time, at) = seen.get(namespace).copied().unwrap_or((0, 0, now));
+        let room = now.saturating_sub(at).saturating_add(AHEAD_SLACK);
+        if block.is_some_and(|b| last_block != 0 && b > last_block.saturating_add(room)) || time.is_some_and(|t| last_time != 0 && t > last_time.saturating_add(room)) {
+            return Err("Chain read: the source jumped implausibly far ahead; reading again.".to_string());
+        }
+        let (b, t) = (block.unwrap_or(0).max(last_block), time.unwrap_or(0).max(last_time));
+        if b > last_block || t > last_time {
+            seen.insert(namespace.to_string(), (b, t, now));
+        }
+        Ok(())
+    })
 }
 
 const BRIDGE: &str = "/api/apps/browser/wallet";
@@ -249,7 +283,9 @@ pub async fn check_contract(namespace: &str, token: &str) -> Result<(), String> 
 /// checked against this, never against the computer's clock.
 pub async fn chain_time(namespace: &str, token: &str) -> Result<u64, String> {
     let ret = read(namespace, "eth_call", json!([{ "to": hex(&HTLC_ADDRESS), "data": hex(&evm_htlc::chain_time()) }, "latest"]), token).await?;
-    ret.as_str().and_then(parse_hex).as_deref().and_then(evm_htlc::decode_chain_time).ok_or("Chain read: no chain time".into())
+    let t = ret.as_str().and_then(parse_hex).as_deref().and_then(evm_htlc::decode_chain_time).ok_or("Chain read: no chain time")?;
+    plausible(namespace, None, Some(t), runtime::now_secs())?;
+    Ok(t)
 }
 
 /// `poster`'s premium for the lock `id` as the swap contract holds it (all zero: none).
@@ -449,6 +485,18 @@ pub async fn send(namespace: &str, account: &Account, tx: &Tx, token: &str, wait
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_source_cannot_jump_far_ahead_of_what_it_said() {
+        let ns = "test#ahead";
+        plausible(ns, Some(1_000), Some(1_800_000_000), 100).unwrap();
+        plausible(ns, Some(1_000 + AHEAD_SLACK), Some(1_800_000_000 + AHEAD_SLACK), 100).unwrap();
+        assert!(plausible(ns, Some(1_000 + 3 * AHEAD_SLACK), None, 100).is_err());
+        assert!(plausible(ns, None, Some(1_800_000_000 + 3 * AHEAD_SLACK), 100).is_err());
+        plausible(ns, Some(1_000 + 3 * AHEAD_SLACK), None, 100 + 2 * AHEAD_SLACK).unwrap();
+        assert!(plausible(ns, Some(1 << 40), None, 100).is_err(), "past the type's range");
+    }
+
     use super::*;
 
     const CONTRACT: Address = HTLC_ADDRESS;

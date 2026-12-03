@@ -563,7 +563,11 @@ fn chain_height(rpc: &str) -> Result<u64, (&'static str, String)> {
         ("node_unreachable", "The local Neptune node did not answer.".to_string())
     };
     let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "chain_height", "params": [] });
-    let reply = ureq::post(rpc)
+    // No redirects: a redirect would lead past the rule that admits a loopback node only.
+    let reply = ureq::builder()
+        .redirects(0)
+        .build()
+        .post(rpc)
         .timeout(NODE_TIMEOUT)
         .set("content-type", "application/json")
         .send_string(&request.to_string())
