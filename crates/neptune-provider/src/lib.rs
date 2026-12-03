@@ -459,11 +459,14 @@ impl Provider {
                 if let Some(old) = old.filter(|o| ends && o["gives_npt"].is_boolean() && !matches!(o["step"].as_str(), Some("done" | "failed"))) {
                     let sources: Vec<wallet::HttpBase> = w.base_rpc.iter().map(|u| wallet::HttpBase(u.clone())).collect();
                     let bases: Vec<&dyn wallet::Base> = sources.iter().map(|b| b as &dyn wallet::Base).collect();
-                    anyhow::ensure!(
-                        w.wallets.ending_settled(&n.id, n.chain, &old, &HttpNode(n.rpc.clone()), &bases)?
-                            && second_agrees(n, w.wallets.tip_height(&HttpNode(n.rpc.clone()))?),
-                        "this swap's money is not settled on chain yet; it cannot be marked finished"
-                    );
+                    // Nothing at stake: fine as it is. Settled on a chain verdict: the second
+                    // Neptune node, when one is configured, must show the same chain.
+                    let ok = match w.wallets.ending_settled(&n.id, n.chain, &old, &HttpNode(n.rpc.clone()), &bases)? {
+                        None => false,
+                        Some(false) => true,
+                        Some(true) => second_agrees(n, w.wallets.tip_height(&HttpNode(n.rpc.clone()))?),
+                    };
+                    anyhow::ensure!(ok, "this swap's money is not settled on chain yet; it cannot be marked finished");
                 }
                 w.wallets.swap_save(&n.id, &id, record.clone())
             }),
@@ -525,8 +528,10 @@ impl Provider {
         }
         // None named: the Base sources the host's chain provider reads (the gateway's
         // environment), so the lock watch reads what the app's own Base reads come from.
+        // The first defaults as the host's does (`https://mainnet.base.org`).
         let base_rpc = if config.base_rpc.is_empty() {
-            ["BASE_RPC_URL", "BASE_SECOND_RPC_URL"].iter().filter_map(|k| std::env::var(k).ok()).filter(|u| !u.trim().is_empty()).collect()
+            let first = std::env::var("BASE_RPC_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://mainnet.base.org".into());
+            std::iter::once(first).chain(std::env::var("BASE_SECOND_RPC_URL").ok().filter(|u| !u.trim().is_empty())).collect()
         } else {
             config.base_rpc
         };

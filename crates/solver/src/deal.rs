@@ -1026,7 +1026,8 @@ pub fn endpoint_chain(chain_id: u64) -> Option<Chain> {
 /// The journal record of finished intents' digests (a prefix of each, with its expiry): a
 /// replayed intent opens no new deal until it expires, however the journal prunes finished
 /// deals and across restarts.
-pub const FINISHED_RECORD: &str = "finished-intents";
+/// (A journal id is 16 to 64 lowercase hex; a deal's is its 64-hex intent digest.)
+pub const FINISHED_RECORD: &str = "f1f1f1f1f1f1f1f1";
 /// Digest characters kept: 48 bits, far past any chance of two intents meeting in an hour.
 pub const FINISHED_PREFIX: usize = 12;
 

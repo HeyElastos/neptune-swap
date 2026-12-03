@@ -1053,10 +1053,10 @@ mod tests {
         wallets.save_book(NET, &book).unwrap();
         node.block_with(vec![out.addition_record()], vec![]);
         node.mine(3);
-        assert!(!wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap(), "its lock is on chain, unspent");
+        assert!(wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap().is_none(), "its lock is on chain, unspent");
         book.locks = vec![lock(true)];
         wallets.save_book(NET, &book).unwrap();
-        assert!(wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap(), "never sent: nothing at stake");
+        assert!(wallets.ending_settled(NET, NETWORK, &record, &node, &[]).unwrap().is_some(), "never sent: nothing at stake");
         fs::remove_dir_all(dir).unwrap();
     }
 

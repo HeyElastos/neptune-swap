@@ -1209,9 +1209,9 @@ mod tests {
         let wallets = Wallets::new(Some(root.clone()));
         let id = "00112233445566778899aabbccddeeff";
         wallets.swap_save("neptune-main", id, serde_json::json!({"step": "quoted"})).unwrap();
-        wallets.swap_save("neptune-main", id, serde_json::json!({"step": "locking_npt"})).unwrap();
+        wallets.swap_save("neptune-main", id, serde_json::json!({"step": "locking_evm"})).unwrap();
         let list = wallets.swap_list("neptune-main").unwrap();
-        assert_eq!(list["swaps"][id]["step"], "locking_npt");
+        assert_eq!(list["swaps"][id]["step"], "locking_evm");
         assert_eq!(list["swaps"].as_object().unwrap().len(), 1);
         let mode = fs::metadata(root.join("neptune-main/journal.json")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

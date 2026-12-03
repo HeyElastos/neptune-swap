@@ -48,6 +48,9 @@ pub(crate) struct Watch {
     done: bool,
     #[serde(default)]
     line: String,
+    /// When a tick last served it (ms).
+    #[serde(default)]
+    served_ms: u64,
 }
 
 /// What a JSON-RPC Base source answers, over HTTP.
@@ -81,11 +84,11 @@ fn quantity(v: &Value) -> Option<u64> {
 }
 
 /// The secret a `Claimed` log of `id` shows on `base`, searched from `from` over at most
-/// `pages` pages and until `deadline`; and the last block searched.
-fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64, pages: usize, deadline: std::time::Instant) -> Result<(Option<Word>, u64)> {
+/// `pages` pages and until `deadline`; and the last block searched (`None`: none was).
+fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64, pages: usize, deadline: std::time::Instant) -> Result<(Option<Word>, Option<u64>)> {
     let latest = quantity(&base.call("eth_blockNumber", json!([]))?).context("no block number")?;
     let topic = evm_htlc::hex(&keccak(b"Claimed(bytes32,bytes32)"));
-    let mut searched = from.saturating_sub(1);
+    let mut searched = None;
     for (start, end) in log_pages(from, latest).into_iter().take(pages) {
         if std::time::Instant::now() >= deadline {
             break;
@@ -96,10 +99,10 @@ fn secret_on(base: &dyn Base, id: &Word, hash_lock: &Word, from: u64, pages: usi
             let topics: Vec<Word> = log["topics"].as_array().into_iter().flatten().filter_map(|t| t.as_str().and_then(parse_word)).collect();
             let Some(data) = log["data"].as_str().and_then(evm_htlc::parse_hex) else { continue };
             if let Some(secret) = claimed_secret(&Log { address: &address, topics: &topics, data: &data }, &HTLC_ADDRESS, id, hash_lock) {
-                return Ok((Some(secret), end));
+                return Ok((Some(secret), Some(end)));
             }
         }
-        searched = end;
+        searched = Some(end);
     }
     Ok((None, searched))
 }
@@ -140,7 +143,7 @@ impl Wallets {
             watches.retain(|w| !w.done);
             ensure!(watches.len() < WATCHES_MAX, "this wallet watches {WATCHES_MAX} locks already");
             let line = if watching { "watching Base for the secret" } else { "no Base source configured: the page must claim" };
-            watches.push(Watch { note, claim_index, from_height, lock_id: lock_id.trim_start_matches("0x").to_string(), from_block, searched_to: None, claim_asked_ms: None, done: false, line: line.into() });
+            watches.push(Watch { note, claim_index, from_height, lock_id: lock_id.trim_start_matches("0x").to_string(), from_block, searched_to: None, claim_asked_ms: None, done: false, line: line.into(), served_ms: 0 });
             self.save_watches(network_id, &watches)?;
         }
         let w = watches.iter().find(|w| w.note.addition_record().canonical_commitment.to_hex() == key).context("watch")?;
@@ -155,10 +158,16 @@ impl Wallets {
             return Ok(());
         }
         let deadline = std::time::Instant::now() + TICK_BUDGET;
-        for w in watches.iter_mut().filter(|w| !w.done) {
+        // Each tick starts with the watch served longest ago: a long search ahead of it never
+        // keeps a later one waiting tick after tick.
+        let mut order: Vec<usize> = (0..watches.len()).filter(|i| !watches[*i].done).collect();
+        order.sort_by_key(|i| watches[*i].served_ms);
+        for i in order {
             if std::time::Instant::now() >= deadline {
                 break;
             }
+            let w = &mut watches[i];
+            w.served_ms = now_ms;
             if let Err(e) = self.watch_one(network_id, network, w, node, bases, now_ms, deadline) {
                 w.line = format!("{e:#}");
             }
@@ -187,10 +196,13 @@ impl Wallets {
         let mut searched = None;
         for base in bases {
             match secret_on(*base, &id, &hash_lock, from, PAGES_PER_TICK, deadline) {
-                Ok((found, latest)) => {
-                    searched = Some(searched.map_or(latest, |s: u64| s.min(latest)));
+                // Only a source that was searched moves the mark (one the time ran out on before
+                // its first page never sets the others back).
+                Ok((found, Some(last))) => {
+                    searched = Some(searched.map_or(last, |s: u64| s.min(last)));
                     secret = secret.or(found);
                 }
+                Ok((found, None)) => secret = secret.or(found),
                 Err(e) => w.line = format!("{e:#}"),
             }
         }
@@ -273,7 +285,7 @@ mod tests {
         let (id, secret, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let hash_lock = evm_htlc::hash_lock(&secret);
         let base = |logs| FakeBase { latest: 100, logs, asked_from: RefCell::new(vec![]) };
-        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap(), (Some(secret), 100));
+        assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap(), (Some(secret), Some(100)));
         assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &id, &other)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "a preimage that does not open the lock");
         assert_eq!(secret_on(&base(vec![claimed(&[9; 20], &id, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "another contract");
         assert_eq!(secret_on(&base(vec![claimed(&HTLC_ADDRESS, &other, &secret)]), &id, &hash_lock, 50, 25, far()).unwrap().0, None, "another lock");

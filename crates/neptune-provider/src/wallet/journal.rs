@@ -62,21 +62,72 @@ impl Wallets {
 /// A record may move on, never back past what its swap committed to: the terms and keys it was
 /// made with, a lock asked for or sent, a secret revealed. A page holding the launch token
 /// cannot make the app forget a swap that may hold funds.
-/// The steps an app swap or a solver deal can be in: a record names one of them, or none.
-const STEPS: [&str; 22] = [
+/// The steps an app swap can be in, and those a solver deal can be in.
+const APP_STEPS: [&str; 16] = [
     "asked", "quoted", "accepted", "locking_npt", "await_evm_lock", "check_evm_lock", "claiming", "await_npt_lock", "check_npt_lock",
-    "locking_evm", "await_secret", "claiming_npt", "refunding_npt", "refunding_evm", "await_npt", "await_claim", "await_evm", "claim_evm",
-    "settling", "done", "failed", "",
+    "locking_evm", "await_secret", "claiming_npt", "refunding_npt", "refunding_evm", "done", "failed",
 ];
+const SOLVER_STEPS: [&str; 9] = ["quoted", "await_npt", "locking_evm", "await_claim", "await_evm", "claim_evm", "settling", "done", "failed"];
+
+/// The JSON kind each field of an app swap record must have (the app's `Swap`): a record the app
+/// could not read would be one it stops driving. `true`: the field must be there.
+const APP_FIELDS: [(&str, Kind, bool); 34] = [
+    ("id", Kind::Str, true), ("main_net", Kind::Bool, true), ("gives_npt", Kind::Bool, true), ("step", Kind::Str, true),
+    ("line", Kind::Str, true), ("key", Kind::Str, true), ("solver", Kind::Str, true), ("intent", Kind::Obj, true),
+    ("quote", Kind::OptObj, true), ("accept", Kind::OptObj, true), ("account", Kind::OptStr, true), ("swap_id", Kind::OptStr, true),
+    ("claim_index", Kind::OptU64, true), ("note", Kind::Any, true), ("from_height", Kind::OptU64, true), ("neptune_refund_ms", Kind::OptU64, true),
+    ("evm_id", Kind::OptStr, true), ("evm_refund_after", Kind::OptU64, true), ("evm_from_block", Kind::OptU64, true), ("job", Kind::OptStr, true),
+    ("accepted_at", Kind::U64, true), ("claim_sent", Kind::Bool, false), ("claim_hash", Kind::OptStr, false), ("absent_since", Kind::OptU64, false),
+    ("lock_absent", Kind::Bool, false), ("submitted_at", Kind::OptU64, false), ("last_sent", Kind::OptPair, false), ("lock_broadcast", Kind::Bool, false),
+    ("asked_refund_ms", Kind::OptU64, false), ("height_at_accept", Kind::OptU64, false), ("secret", Kind::OptStr, false), ("premium_sent", Kind::OptU64, false),
+    ("premium_back_sent", Kind::OptU64, false), ("watched", Kind::Bool, false),
+];
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Str,
+    Bool,
+    U64,
+    Obj,
+    Any,
+    OptStr,
+    OptU64,
+    OptObj,
+    OptPair,
+}
+
+impl Kind {
+    fn fits(self, v: &Value) -> bool {
+        match self {
+            Kind::Str => v.is_string(),
+            Kind::Bool => v.is_boolean(),
+            Kind::U64 => v.is_u64(),
+            Kind::Obj => v.is_object(),
+            Kind::Any => true,
+            Kind::OptStr => v.is_null() || v.is_string(),
+            Kind::OptU64 => v.is_null() || v.is_u64(),
+            Kind::OptObj => v.is_null() || v.is_object(),
+            Kind::OptPair => v.is_null() || v.as_array().is_some_and(|a| a.len() == 2 && a[0].is_string() && a[1].is_u64()),
+        }
+    }
+}
 
 fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
     const FIXED_ONCE_SET: [&str; 9] = ["key", "intent", "quote", "accept", "account", "swap_id", "claim_index", "gives_npt", "main_net"];
-    // A step is one the app or the solver knows, and a record that had one keeps one: a record
-    // the app cannot read would be one it stops driving.
-    if !old["step"].is_null() || !new["step"].is_null() {
-        let step = new["step"].as_str().unwrap_or("");
-        ensure!(!step.is_empty() && STEPS.contains(&step), "a kept swap's step must be a known one");
+    // An app swap stays one the app can read (its fields of the kinds the app reads, its step
+    // an app step); a solver deal names a solver step; neither becomes a found lock, nor a found
+    // lock a swap (either would stop the app driving it, with no ending checked).
+    if old["gives_npt"].is_boolean() {
+        for (field, kind, required) in APP_FIELDS {
+            let v = new.get(field);
+            ensure!(v.map_or(!required, |v| kind.fits(v)), "a kept swap's {field} must stay of its kind");
+        }
+        ensure!(new["step"].as_str().is_some_and(|s| APP_STEPS.contains(&s)), "a kept swap's step must be an app step");
+    } else if !old["step"].is_null() {
+        ensure!(new["step"].as_str().is_some_and(|s| SOLVER_STEPS.contains(&s)), "a kept deal's step must be a solver step");
     }
+    ensure!(old["recovered"].is_null() == new["recovered"].is_null(), "a swap cannot become a found lock, nor a found lock a swap");
+    ensure!(!old["recovered"].is_null() || old["step"].is_null() == new["step"].is_null() || old.as_object().is_some_and(|o| o.is_empty()), "a found lock takes no step");
     // "Its lock was not found" only as the swap ends, where the ending is checked.
     if old["lock_absent"] != true && new["lock_absent"] == true {
         ensure!(matches!(new["step"].as_str(), Some("done" | "failed")), "a swap's lock is marked absent only as it ends");
@@ -116,12 +167,6 @@ fn keeps_commitments(old: &Value, new: &Value) -> Result<()> {
 }
 
 impl Wallets {
-    /// Whether the money of an app's open swap `old` (a record with `gives_npt`) is settled on
-    /// chain, so the swap may be marked finished: what a page holding the launch token cannot
-    /// fake (the review's NS-a908f0-18). Giving NPT: its own lock never went out, or is spent
-    /// three blocks deep, or one of its inputs is spent back that deep. Getting NPT: no Base lock
-    /// of the user's went out (or none was found), or its NPT claim is three deep, or its Base
-    /// lock is spent (refunded, or claimed by the trader) on a Base source.
     /// Whether a found lock's NPT (`recovered.lock`) is settled: its spend three blocks deep.
     pub(crate) fn found_lock_settled(&self, network_id: &str, recovered: &Value, node: &dyn super::Node) -> Result<bool> {
         let lock = &recovered["lock"];
@@ -136,13 +181,49 @@ impl Wallets {
         Ok(spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH)
     }
 
-    pub(crate) fn ending_settled(&self, network_id: &str, network: super::Network, old: &Value, node: &dyn super::Node, bases: &[&dyn super::Base]) -> Result<bool> {
+    /// Whether the money of an app's open swap `old` (a record with `gives_npt`) is settled on
+    /// chain, so the swap may be marked finished: what a page holding the launch token cannot
+    /// fake (the review's NS-a908f0-18). `None`: not settled. `Some(false)`: nothing of the
+    /// user's is at stake. `Some(true)`: settled on a chain verdict (which a second Neptune
+    /// node, when one is configured, must also agree with).
+    ///
+    /// Giving NPT: its own lock never went out; or it is spent three blocks deep; or one of
+    /// its inputs is spent back that deep; or the user's claim of the trader's Base lock shows
+    /// on a Base source (the swap completed on the user's side). Getting NPT: no Base lock of
+    /// the user's went out (or none was found); or its NPT claim is three deep; or its Base lock
+    /// is spent, or absent past its refund time, on a Base source.
+    pub(crate) fn ending_settled(&self, network_id: &str, network: super::Network, old: &Value, node: &dyn super::Node, bases: &[&dyn super::Base]) -> Result<Option<bool>> {
         let settled = |spent: &Value| spent["spent"] == true && spent["depth"].as_u64().unwrap_or(0) >= intents_protocol::NPT_SETTLED_DEPTH;
+        let read = |base: &dyn super::Base, data: Vec<u8>| -> Option<Vec<u8>> {
+            let call = json!([{ "to": evm_htlc::hex(&evm_htlc::HTLC_ADDRESS), "data": evm_htlc::hex(&data) }, "latest"]);
+            base.call("eth_call", call).ok()?.as_str().and_then(evm_htlc::parse_hex)
+        };
+        let evm_id = old["evm_id"].as_str().and_then(evm_htlc::parse_word);
         if old["gives_npt"] == true {
-            let Some(swap_id) = old["swap_id"].as_str() else { return Ok(true) };
-            let Some((never_sent, inputs)) = self.lock_record(network_id, swap_id)? else { return Ok(true) };
-            if never_sent || settled(&self.htlc_spent(network_id, Some(swap_id), None, 0, node)?) {
-                return Ok(true);
+            let Some(swap_id) = old["swap_id"].as_str() else { return Ok(Some(false)) };
+            let Some((never_sent, inputs)) = self.lock_record(network_id, swap_id)? else { return Ok(Some(false)) };
+            if never_sent {
+                return Ok(Some(false));
+            }
+            if settled(&self.htlc_spent(network_id, Some(swap_id), None, 0, node)?) {
+                return Ok(Some(true));
+            }
+            // The user claimed the trader's Base lock: its `Claimed` log shows on a source.
+            if let (Some(id), Some(_)) = (evm_id, old["claim_hash"].as_str()) {
+                let topic = evm_htlc::hex(&evm_htlc::keccak(b"Claimed(bytes32,bytes32)"));
+                let from = old["evm_from_block"].as_u64().unwrap_or(0);
+                let claimed = bases.iter().any(|base| {
+                    let latest = base.call("eth_blockNumber", json!([])).ok().and_then(|v| u64::from_str_radix(v.as_str()?.trim_start_matches("0x"), 16).ok());
+                    latest.is_some_and(|latest| {
+                        evm_htlc::log_pages(from, latest).into_iter().any(|(start, end)| {
+                            let filter = json!([{ "address": evm_htlc::hex(&evm_htlc::HTLC_ADDRESS), "topics": [topic, evm_htlc::hex(&id)], "fromBlock": format!("0x{start:x}"), "toBlock": format!("0x{end:x}") }]);
+                            base.call("eth_getLogs", filter).ok().and_then(|logs| logs.as_array().map(|l| !l.is_empty())).unwrap_or(false)
+                        })
+                    })
+                });
+                if claimed {
+                    return Ok(Some(true));
+                }
             }
             let tip = super::view::tip_now(node)?;
             let wallet = self.load(network_id, network)?;
@@ -150,25 +231,21 @@ impl Wallets {
                 inputs.contains(&c.index_set_hash.to_hex())
                     && c.spent_height.is_some_and(|h| tip.height.saturating_sub(h) + 1 >= intents_protocol::NPT_SETTLED_DEPTH)
             });
-            return Ok(spent_back);
+            return Ok(spent_back.then_some(true));
         }
         if old["lock_broadcast"] != true || old["lock_absent"] == true {
-            return Ok(true);
+            return Ok(Some(false));
         }
         let note: light_core::swap::HtlcNote = serde_json::from_value(old["note"].clone())?;
         let claim = self.htlc_spent(network_id, None, Some(note), old["from_height"].as_u64().unwrap_or(0), node)?;
         if settled(&claim) && claim["by_claim"] == true {
-            return Ok(true);
+            return Ok(Some(true));
         }
-        let Some(id) = old["evm_id"].as_str().and_then(evm_htlc::parse_word) else { return Ok(false) };
+        let Some(id) = evm_id else { return Ok(None) };
         let refund_after = old["evm_refund_after"].as_u64().unwrap_or(u64::MAX);
-        let read = |base: &dyn super::Base, data: Vec<u8>| -> Option<Vec<u8>> {
-            let call = json!([{ "to": evm_htlc::hex(&evm_htlc::HTLC_ADDRESS), "data": evm_htlc::hex(&data) }, "latest"]);
-            base.call("eth_call", call).ok()?.as_str().and_then(evm_htlc::parse_hex)
-        };
         // Spent (refunded, or claimed by the trader); or never made and now never can be (absent
         // with Base's clock past its refund time: the contract takes no lock after it).
-        Ok(bases.iter().any(|base| {
+        let base_settled = bases.iter().any(|base| {
             let lock = read(*base, evm_htlc::locks(&id)).and_then(|r| evm_htlc::decode_lock(&r));
             let now = read(*base, evm_htlc::chain_time()).and_then(|r| evm_htlc::decode_chain_time(&r));
             match (lock, now) {
@@ -176,7 +253,8 @@ impl Wallets {
                 (Some(lock), Some(now)) => lock.sender == [0; 20] && now >= refund_after,
                 _ => false,
             }
-        }))
+        });
+        Ok(base_settled.then_some(false))
     }
 }
 
@@ -211,7 +289,11 @@ mod tests {
 
     #[test]
     fn a_kept_swap_cannot_be_made_unreadable_or_moved_around_its_ending_check() {
-        let old = json!({ "step": "refunding_npt", "gives_npt": true, "swap_id": "aa", "main_net": false });
+        let old = json!({
+            "id": "aa", "main_net": false, "gives_npt": true, "step": "refunding_npt", "line": "", "key": "k", "solver": "s",
+            "intent": {}, "quote": {}, "accept": {}, "account": "ab", "swap_id": "aa", "claim_index": null, "note": {}, "from_height": 1,
+            "neptune_refund_ms": 5, "evm_id": null, "evm_refund_after": null, "evm_from_block": null, "job": null, "accepted_at": 1,
+        });
         let with = |field: &str, value: Value| {
             let mut new = old.clone();
             new[field] = value;
@@ -222,6 +304,11 @@ mod tests {
         assert!(with("step", Value::Null).is_err(), "a step dropped");
         assert!(with("gives_npt", json!(false)).is_err(), "the side flipped");
         assert!(with("main_net", json!(true)).is_err());
+        assert!(with("step", json!("settling")).is_err(), "a solver step the app could not read");
+        assert!(with("line", json!(0)).is_err(), "a field of another kind");
+        assert!(with("accepted_at", Value::Null).is_err(), "a field the app needs");
+        assert!(with("watched", json!(1)).is_err(), "a defaulted field of another kind");
+        assert!(with("recovered", json!({ "lock": {}, "done": true })).is_err(), "a swap grafted into a found lock");
         assert!(with("lock_absent", json!(true)).is_err(), "absent only as the swap ends");
         let mut ending = old.clone();
         (ending["step"], ending["lock_absent"]) = (json!("failed"), json!(true));
@@ -242,11 +329,11 @@ mod tests {
         wallets.new_book(NET).unwrap();
         let none: &[&dyn super::super::Base] = &[];
         // Giving NPT: no lock made for the swap (or none asked): nothing at stake.
-        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true, "swap_id": "aa11" }), &node, none).unwrap());
-        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true }), &node, none).unwrap());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true, "swap_id": "aa11" }), &node, none).unwrap().is_some());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": true }), &node, none).unwrap().is_some());
         // Getting NPT with no Base lock of the user's sent, or one that was not found: settled.
-        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": false }), &node, none).unwrap());
-        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": true, "lock_absent": true }), &node, none).unwrap());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": false }), &node, none).unwrap().is_some());
+        assert!(wallets.ending_settled(NET, NETWORK, &json!({ "gives_npt": false, "lock_broadcast": true, "lock_absent": true }), &node, none).unwrap().is_some());
         // A Base lock sent: settled only once a Base source shows it spent, or absent past its
         // refund time; an NPT note that is not on chain is no claim.
         let wallet = light_core::LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
@@ -273,11 +360,11 @@ mod tests {
         let spent = Base1 { sender: 5, spent: true, now: 500 };
         let absent_early = Base1 { sender: 0, spent: false, now: 999 };
         let absent_late = Base1 { sender: 0, spent: false, now: 1_000 };
-        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, &[&open]).unwrap(), "a Base lock still out");
-        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&spent]).unwrap());
-        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_early]).unwrap(), "absent, but it may still land");
-        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_late]).unwrap());
-        assert!(!wallets.ending_settled(NET, NETWORK, &sent, &node, none).unwrap(), "no Base source: not shown settled");
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&open]).unwrap().is_none(), "a Base lock still out");
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&spent]).unwrap().is_some());
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_early]).unwrap().is_none(), "absent, but it may still land");
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, &[&absent_late]).unwrap().is_some());
+        assert!(wallets.ending_settled(NET, NETWORK, &sent, &node, none).unwrap().is_none(), "no Base source: not shown settled");
         fs::remove_dir_all(root).unwrap();
     }
 }

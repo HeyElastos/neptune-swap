@@ -1060,6 +1060,34 @@ mod tests {
         assert!(greedy.on_quote(&quote, NOW).is_err());
     }
 
+    /// The fields and kinds the provider holds an app record to (neptune-provider journal.rs
+    /// APP_FIELDS): every record the app writes must pass, at every step.
+    #[test]
+    fn a_swap_record_has_the_fields_the_provider_holds_it_to() {
+        let required = ["id", "main_net", "gives_npt", "step", "line", "key", "solver", "intent", "quote", "accept", "account", "swap_id", "claim_index", "note", "from_height", "neptune_refund_ms", "evm_id", "evm_refund_after", "evm_from_block", "job", "accepted_at"];
+        for swap in [started(true), started(false), accepted_giver()] {
+            let record = serde_json::to_value(&swap).unwrap();
+            for field in required {
+                assert!(record.get(field).is_some(), "{field} missing: {record}");
+            }
+            for (field, v) in record.as_object().unwrap() {
+                let ok = match field.as_str() {
+                    "id" | "line" | "key" | "solver" => v.is_string(),
+                    "main_net" | "gives_npt" | "claim_sent" | "lock_absent" | "lock_broadcast" | "watched" => v.is_boolean(),
+                    "step" => v.is_string(),
+                    "intent" => v.is_object(),
+                    "quote" | "accept" => v.is_null() || v.is_object(),
+                    "account" | "swap_id" | "evm_id" | "job" | "claim_hash" | "secret" => v.is_null() || v.is_string(),
+                    "accepted_at" => v.is_u64(),
+                    "last_sent" => v.is_null() || v.as_array().is_some_and(|a| a.len() == 2 && a[0].is_string() && a[1].is_u64()),
+                    "note" => true,
+                    _ => v.is_null() || v.is_u64(),
+                };
+                assert!(ok, "{field} is {v}");
+            }
+        }
+    }
+
     #[test]
     fn an_accepted_swap_never_ends_by_the_clock_alone() {
         let mut swap = accepted_giver();
