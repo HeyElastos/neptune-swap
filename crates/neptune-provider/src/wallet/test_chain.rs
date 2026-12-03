@@ -114,6 +114,16 @@ impl ChainNode {
         chain.push(block);
     }
 
+    /// Lets every coin past the lustration barrier at the tip (none must lustrate), so tests
+    /// can spend coins the chain made.
+    #[allow(dead_code)]
+    pub fn lift_barrier(&self) {
+        use light_core::neptune_consensus::block::pow::LustrationStatus;
+        let mut chain = self.chain.lock().unwrap();
+        let tip = chain.last_mut().unwrap();
+        tip.set_lustration_status(LustrationStatus { counter: NativeCurrencyAmount::coins(1_000_000), max_lustrating_aocl_leaf_index: 0 });
+    }
+
     /// Drops every block above `height`: the next blocks mined replace them.
     pub fn cut_to(&self, height: u64) {
         self.chain.lock().unwrap().truncate(height as usize + 1);
@@ -140,6 +150,8 @@ impl Node for ChainNode {
                 };
                 json!({ "blocks": blocks })
             }
+            // Taken (not mined): a test mines what it wants on chain itself.
+            Some("wallet_submitTransaction") => json!({ "success": true }),
             other => bail!("the test chain does not answer {other:?}"),
         };
         Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string())

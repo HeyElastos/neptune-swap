@@ -588,6 +588,11 @@ impl Wallets {
     }
 
     /// Whether job `id` failed (then what it would have sent never went out).
+    /// Whether this process knows the job `id` (one from before a restart, or expired, is not).
+    pub(crate) fn job_known(&self, id: &str) -> bool {
+        self.jobs.lock().is_ok_and(|jobs| jobs.contains_key(id))
+    }
+
     pub(crate) fn job_failed(&self, id: &str) -> bool {
         let Ok(jobs) = self.jobs.lock() else { return false };
         Self::expire_jobs(&jobs);

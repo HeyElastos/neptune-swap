@@ -261,8 +261,11 @@ impl Wallets {
         let existing = |lock: &Lock| json!({ "swap_id": lock.id, "hash_lock": lock.note.hash_lock, "note": lock.note, "from_height": lock.sent_at_height, "existing": true });
         if let Some(lock) = &earlier {
             ensure!(lock.note.claim_lock.eq_ignore_ascii_case(&claim_lock.to_hex()), "that swap is locked for another claim key");
-            // Sent (or being sent): the same lock, with no node asked.
-            let unsent = lock.never_sent || lock.job.as_ref().map_or(!lock.sent, |job| self.job_failed(job));
+            // Sent (or being sent): the same lock, with no node asked. A job this process does
+            // not know (lost in a restart mid-proof) and never marked sent counts as unsent: the
+            // lock is made again from the very same coins below, so if the first did go out its
+            // spent inputs make this answer the same lock after all.
+            let unsent = lock.never_sent || lock.job.as_ref().map_or(!lock.sent, |job| self.job_failed(job) || (!lock.sent && !self.job_known(job)));
             if !unsent || now_ms >= lock.note.refund_after_ms {
                 return Ok(existing(lock));
             }
@@ -984,6 +987,37 @@ mod tests {
         for r in [giver_root, receiver_root] {
             fs::remove_dir_all(r).unwrap();
         }
+    }
+
+    /// A lock whose proving job was lost in a restart, never marked sent, is not answered as
+    /// "existing": it is made again from the very same coins (NS-a908f0-14).
+    #[test]
+    fn a_lock_whose_job_was_lost_in_a_restart_is_made_again() {
+        let node = ChainNode::new();
+        node.mine(2);
+        node.pay(&[(&crate::wallet::test_chain::first_key(), 3)]);
+        node.mine(1);
+        node.lift_barrier();
+        let dir = root("lost-job");
+        let tip = view::tip_now(&node).unwrap();
+        let refund_ms = tip.timestamp_ms + 3_600_000;
+        let claim_lock = LightWallet::from_phrase(PHRASE, NETWORK).unwrap().swap_lock(9).to_hex();
+        let id = {
+            let wallets = Wallets::new(Some(dir.clone()));
+            wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
+            wallets.new_book(NET).unwrap();
+            let id = wallets.htlc_prepare(NET, NETWORK, tip.timestamp_ms).unwrap()["swap_id"].as_str().unwrap().to_string();
+            let first = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, tip.timestamp_ms, &node, Proving::Background).unwrap();
+            assert!(first["job"].is_string(), "{first}");
+            id
+            // The provider stops here: its job, mid-proof, is gone with it.
+        };
+        let wallets = Wallets::new(Some(dir.clone()));
+        let again = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, tip.timestamp_ms, &node, Proving::Wait).unwrap();
+        assert_ne!(again["existing"], true, "a lock never sent is made again: {again}");
+        let book = wallets.book(NET).unwrap();
+        assert_eq!(book.locks.iter().filter(|l| l.id == id).count(), 1, "one lock, the same one");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
