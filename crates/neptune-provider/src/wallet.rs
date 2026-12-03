@@ -52,6 +52,8 @@ enum JobState {
 
 struct Job {
     network_id: String,
+    /// When proving began (ms): a job proving far longer than any proof takes is failed.
+    started_ms: u64,
     state: std::sync::Arc<std::sync::Mutex<JobState>>,
     /// A payment's pending entry for the history; swap locks, claims and refunds have none.
     pending: Option<light_core::history::PendingSend>,
@@ -548,20 +550,42 @@ impl Wallets {
         let state = std::sync::Arc::new(std::sync::Mutex::new(JobState::Proving));
         let (job_state, job_node) = (state.clone(), node.handle());
         std::thread::spawn(move || {
-            let outcome = submit_witness(witness, network, job_node.as_ref());
-            *job_state.lock().unwrap() = match outcome {
-                Ok(()) => JobState::Sent { recorded: false },
-                Err(e) => JobState::Failed(format!("{e:#}")),
+            // A thread that ends without an answer (a panic) leaves a failed job, never one
+            // proving for good.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit_witness(witness, network, job_node.as_ref())));
+            *job_state.lock().unwrap_or_else(|e| e.into_inner()) = match outcome {
+                Ok(Ok(())) => JobState::Sent { recorded: false },
+                Ok(Err(e)) => JobState::Failed(format!("{e:#}")),
+                Err(_) => JobState::Failed("the proving thread stopped".into()),
             };
         });
-        jobs.insert(id.clone(), Job { network_id: network_id.to_string(), state, pending, reply });
+        jobs.insert(id.clone(), Job { network_id: network_id.to_string(), started_ms: now_ms, state, pending, reply });
         id
     }
 
     /// Whether a transaction of this network is still being proven: one at a time, so two
     /// never spend the same coins.
     fn proving(jobs: &std::collections::HashMap<String, Job>, network_id: &str) -> bool {
-        jobs.values().any(|j| j.network_id == network_id && matches!(*j.state.lock().unwrap(), JobState::Proving))
+        Self::expire_jobs(jobs);
+        jobs.values().any(|j| j.network_id == network_id && matches!(*j.state.lock().unwrap_or_else(|e| e.into_inner()), JobState::Proving))
+    }
+
+    /// A job still proving long past any proof's time is failed: nothing waits on it for good.
+    fn expire_jobs(jobs: &std::collections::HashMap<String, Job>) {
+        let now = now_ms();
+        for job in jobs.values().filter(|j| now > j.started_ms + JOB_LIMIT_MS) {
+            let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, JobState::Proving) {
+                *state = JobState::Failed("proving took far longer than it should; nothing is known to have been sent".into());
+            }
+        }
+    }
+
+    /// Whether job `id` failed (then what it would have sent never went out).
+    pub(crate) fn job_failed(&self, id: &str) -> bool {
+        let Ok(jobs) = self.jobs.lock() else { return false };
+        Self::expire_jobs(&jobs);
+        jobs.get(id).is_some_and(|j| matches!(*j.state.lock().unwrap_or_else(|e| e.into_inner()), JobState::Failed(_)))
     }
 
     /// Where a payment job stands: "proving", "sent" (with what was sent) or
@@ -569,8 +593,9 @@ impl Wallets {
     /// time it is seen here.
     pub fn send_status(&self, network_id: &str, network: Network, job: &str) -> Result<Value> {
         let jobs = self.jobs.lock().map_err(|_| anyhow::anyhow!("jobs lock"))?;
+        Self::expire_jobs(&jobs);
         let found = jobs.get(job).filter(|j| j.network_id == network_id).context("no such payment")?;
-        let mut state = found.state.lock().unwrap();
+        let mut state = found.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(match &mut *state {
             JobState::Proving => json!({ "state": "proving" }),
             JobState::Failed(message) => json!({ "state": "failed", "message": message }),
@@ -742,6 +767,9 @@ pub(crate) fn verify_at_tip(wallet: &mut LightWallet, node: &dyn Node) -> Result
         .context("the node's chain did not verify; nothing from it is trusted")?;
     Ok(())
 }
+
+/// Longer than any proof takes (real proving runs about half a minute per input).
+const JOB_LIMIT_MS: u64 = 60 * 60 * 1000;
 
 fn blocks(node: &dyn Node, from: u64, to: u64) -> Result<Vec<light_core::neptune_rpc_api::model::wallet::block::RpcWalletBlock>> {
     rpc::parse_blocks(&node.call(rpc::get_blocks_request(from, to))?)

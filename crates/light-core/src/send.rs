@@ -63,7 +63,14 @@ impl LightWallet {
     /// Picks unspent coins, largest first, that are spendable at `now_ms`
     /// and together cover `amount + fee`.
     pub fn plan_spend(&self, amount: &str, fee: &str, now_ms: u64) -> Result<SpendPlan> {
+        self.plan_spend_avoiding(amount, fee, now_ms, &[])
+    }
+
+    /// As [`Self::plan_spend`], leaving out the coins a sent transaction not yet mined spends
+    /// (the pending payments' and `avoid`): two transactions never plan the same coin.
+    pub fn plan_spend_avoiding(&self, amount: &str, fee: &str, now_ms: u64, avoid: &[Digest]) -> Result<SpendPlan> {
         let (amount, fee) = (parse_amount(amount)?, parse_amount(fee)?);
+        let busy = |c: &Coin| avoid.contains(&c.index_set_hash) || self.state.pending.iter().any(|p| p.coins.contains(&c.index_set_hash));
         ensure!(amount.is_positive(), "send a positive amount");
         let needed = amount + fee;
         let now = Timestamp::millis(now_ms);
@@ -72,7 +79,7 @@ impl LightWallet {
             .coins
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.spent_height.is_none() && c.utxo.can_spend_at(now))
+            .filter(|(_, c)| c.spent_height.is_none() && c.utxo.can_spend_at(now) && !busy(c))
             .collect();
         candidates.sort_by_key(|(_, c)| std::cmp::Reverse(c.utxo.get_native_currency_amount()));
         let mut chosen = vec![];
