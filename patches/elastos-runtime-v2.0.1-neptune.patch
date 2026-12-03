@@ -846,7 +846,7 @@ index 54f148d8..904e504f 100644
      if !accounts
          .accounts
 diff --git a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
-index c6742ea3..a0b54368 100644
+index c6742ea3..33ed1f1b 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs
 @@ -1602,6 +1602,462 @@ pub(super) async fn gateway_library_events_stream(
@@ -1312,7 +1312,7 @@ index c6742ea3..a0b54368 100644
  pub(super) async fn gateway_provider_proxy(
      State(state): State<GatewayState>,
      Path((scheme, op)): Path<(String, String)>,
-@@ -1702,6 +2158,38 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1702,6 +2158,40 @@ pub(super) async fn gateway_provider_proxy(
                      .into_response()
              }
          },
@@ -1325,7 +1325,9 @@ index c6742ea3..a0b54368 100644
 +            | "wallet_send_status" | "prices" | "solver_identity" | "offer_sign" | "job_status"
 +            | "htlc_claim_lock" | "htlc_prepare" | "htlc_lock" | "htlc_status" | "htlc_check"
 +            | "htlc_secret" | "htlc_claim" | "htlc_refund" | "htlc_spent" | "swap_save"
-+            | "swap_list" | "htlc_restore" | "htlc_cancel" => &[NEPTUNE_SWAP_CAPSULE_ID],
++            | "swap_list" | "htlc_restore" | "htlc_cancel" | "htlc_watch" => {
++                &[NEPTUNE_SWAP_CAPSULE_ID]
++            }
 +            _ => {
 +                return (
 +                    StatusCode::NOT_FOUND,
@@ -1351,7 +1353,7 @@ index c6742ea3..a0b54368 100644
          _ => return (StatusCode::NOT_FOUND, "Gateway provider not found").into_response(),
      };
      let required = match require_home_launch_token_binding(&state.data_dir, &headers, allowed_apps)
-@@ -1727,6 +2215,12 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1727,6 +2217,12 @@ pub(super) async fn gateway_provider_proxy(
      /* The verified capsule behind the launch token: model runs are bound and
      audited to it, never to a fixed name. */
      let launch_capsule_id = required.launch_context.executable_actor.clone();
@@ -1364,7 +1366,7 @@ index c6742ea3..a0b54368 100644
      if scheme == "net" && matches!(op.as_str(), "http" | "connect" | "resolve" | "stream") {
          return (
              StatusCode::GONE,
-@@ -1757,6 +2251,15 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1757,6 +2253,15 @@ pub(super) async fn gateway_provider_proxy(
              Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
          }
      };
@@ -1380,7 +1382,7 @@ index c6742ea3..a0b54368 100644
      if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
          return (
              StatusCode::BAD_REQUEST,
-@@ -1839,6 +2342,11 @@ pub(super) async fn gateway_provider_proxy(
+@@ -1839,6 +2344,11 @@ pub(super) async fn gateway_provider_proxy(
                  }
              }
          }
@@ -1392,7 +1394,7 @@ index c6742ea3..a0b54368 100644
      } else {
          request["op"] = serde_json::Value::String(op.clone());
      }
-@@ -2474,6 +2982,7 @@ fn runtime_custody_purchase_transaction_request(
+@@ -2474,6 +2984,7 @@ fn runtime_custody_purchase_transaction_request(
          to: stage.to.clone(),
          value: stage.value.clone(),
          data: stage.data.clone(),
@@ -1400,7 +1402,7 @@ index c6742ea3..a0b54368 100644
          approval_reason: "Buy protected content access".to_string(),
          metadata: serde_json::json!({
              "product_operation": format!("protected_content_purchase_{}", stage.stage),
-@@ -2997,6 +3506,7 @@ fn runtime_custody_creator_operator_approval_request(
+@@ -2997,6 +3508,7 @@ fn runtime_custody_creator_operator_approval_request(
          to: operative.to_string(),
          value: "0x0".to_string(),
          data,
@@ -1408,7 +1410,7 @@ index c6742ea3..a0b54368 100644
          approval_reason: "Allow the marketplace gateway to deliver sold copies".to_string(),
          metadata: serde_json::json!({
              "product_operation": "protected_content_creator_operator_approval",
-@@ -3259,6 +3769,7 @@ fn runtime_custody_creator_transaction_request(
+@@ -3259,6 +3771,7 @@ fn runtime_custody_creator_transaction_request(
          to: chain_plan.to.clone(),
          value: chain_plan.value.clone(),
          data: chain_plan.data.clone(),
@@ -1416,7 +1418,7 @@ index c6742ea3..a0b54368 100644
          approval_reason: "Create protected-content creator listing".to_string(),
          metadata: serde_json::json!({
              "product_operation": "protected_content_creator_mint",
-@@ -4647,3 +5158,185 @@ mod tests {
+@@ -4647,3 +5160,185 @@ mod tests {
          }
      }
  }
@@ -1602,8 +1604,50 @@ index c6742ea3..a0b54368 100644
 +        }
 +    }
 +}
+diff --git a/elastos/crates/elastos-server/src/api/gateway_tests/support_providers.rs b/elastos/crates/elastos-server/src/api/gateway_tests/support_providers.rs
+index 68f18c13..2eac84ff 100644
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/support_providers.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/support_providers.rs
+@@ -458,6 +458,7 @@ fn mock_chain_broadcast_counts() -> &'static std::sync::Mutex<HashMap<String, us
+ fn reset_mock_chain_broadcast_count(signed_transaction: &str) {
+     let mut counts = mock_chain_broadcast_counts().lock().unwrap();
+     counts.remove(signed_transaction);
++    counts.remove(&format!("second:{signed_transaction}"));
+     drop(counts);
+     mock_chain_uncertain_broadcasts()
+         .lock()
+@@ -1171,8 +1172,15 @@ impl Provider for MockChainProvider {
+             }
+             Some("broadcast_transaction") => {
+                 let signed_transaction = required_test_str(request, "signed_transaction")?;
++                // A chain's second source is counted apart: the first source's count is what
++                // the never-rebroadcast tests hold to.
++                let key = if required_test_str(request, "network")?.ends_with("-second") {
++                    format!("second:{signed_transaction}")
++                } else {
++                    signed_transaction.to_string()
++                };
+                 let mut counts = mock_chain_broadcast_counts().lock().unwrap();
+-                *counts.entry(signed_transaction.to_string()).or_insert(0) += 1;
++                *counts.entry(key).or_insert(0) += 1;
+                 drop(counts);
+                 if mock_chain_uncertain_broadcasts()
+                     .lock()
+diff --git a/elastos/crates/elastos-server/src/api/gateway_tests/wallet/send.rs b/elastos/crates/elastos-server/src/api/gateway_tests/wallet/send.rs
+index 6d85c8c2..e2dbb0be 100644
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/wallet/send.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/wallet/send.rs
+@@ -112,6 +112,8 @@ async fn test_wallet_send_signs_and_broadcasts_managed_evm_transaction() {
+         "elastos.chain.broadcast_receipt/v1"
+     );
+     assert_eq!(mock_chain_broadcast_count(&expected_signed_transaction), 1);
++    // The same signed transaction also went to the chain's second source, once.
++    assert_eq!(mock_chain_broadcast_count(&format!("second:{expected_signed_transaction}")), 1);
+     let effect_store = transaction_effect_store_for_test(
+         &state,
+         wallet_read_authority.verified_context().principal_id(),
 diff --git a/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs b/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
-index e25eb40b..25c5713f 100644
+index e25eb40b..504e0820 100644
 --- a/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
 +++ b/elastos/crates/elastos-server/src/api/gateway_transaction_effects.rs
 @@ -46,6 +46,9 @@ pub(in crate::api::gateway) struct RuntimeTransactionRequest {
@@ -1616,7 +1660,50 @@ index e25eb40b..25c5713f 100644
      pub(in crate::api::gateway) approval_reason: String,
      pub(in crate::api::gateway) metadata: Value,
  }
-@@ -1623,19 +1626,18 @@ async fn prepare_chain_transaction(
+@@ -1178,16 +1181,32 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
+             store.effects[effect_index].state = TransactionEffectState::BroadcastInFlight;
+             store.effects[effect_index].updated_at = now_ts();
+             save_transaction_effect_store(state, &store)?;
+-            let receipt = transaction_chain_data(
+-                state,
+-                &store.effects[effect_index].authority,
+-                json!({
+-                    "op": "broadcast_transaction",
+-                    "network": network,
+-                    "signed_transaction": signed_transaction,
+-                }),
+-            )
+-            .await?;
++            // The same signed transaction also goes to the chain's second source when the host
++            // has one (`{network}-second`): one endpoint that drops it cannot keep it off the
++            // chain. Its answer never decides anything; the first source's is validated below.
++            let authority_binding = store.effects[effect_index].authority.clone();
++            let second_network = format!("{network}-second");
++            let (receipt, _) = tokio::join!(
++                transaction_chain_data(
++                    state,
++                    &authority_binding,
++                    json!({
++                        "op": "broadcast_transaction",
++                        "network": network,
++                        "signed_transaction": signed_transaction,
++                    }),
++                ),
++                transaction_chain_data(
++                    state,
++                    &authority_binding,
++                    json!({
++                        "op": "broadcast_transaction",
++                        "network": second_network,
++                        "signed_transaction": signed_transaction,
++                    }),
++                ),
++            );
++            let receipt = receipt?;
+             if let Err(err) = validate_chain_result(&receipt, &network, &expected_hash, true, None)
+             {
+                 let effect = &mut store.effects[effect_index];
+@@ -1623,19 +1642,18 @@ async fn prepare_chain_transaction(
                  "transaction request has an invalid EVM namespace".to_string(),
              )
          })?;
@@ -1648,7 +1735,7 @@ index e25eb40b..25c5713f 100644
      if intent.get("schema").and_then(Value::as_str)
          != Some("elastos.chain.unsigned_transaction_intent/v1")
          || intent.get("transaction_type").and_then(Value::as_str) != Some("eip155_legacy")
-@@ -1660,6 +1662,12 @@ async fn prepare_chain_transaction(
+@@ -1660,6 +1678,12 @@ async fn prepare_chain_transaction(
              .is_some_and(|to| to.eq_ignore_ascii_case(&request.to))
          || intent.get("value").and_then(Value::as_str) != Some(request.value.as_str())
          || intent.get("data").and_then(Value::as_str) != Some(request.data.as_str())
@@ -1661,7 +1748,7 @@ index e25eb40b..25c5713f 100644
          || intent
              .get("requires_wallet_approval")
              .and_then(Value::as_bool)
-@@ -1764,7 +1772,7 @@ fn validate_transaction_request(
+@@ -1764,7 +1788,7 @@ fn validate_transaction_request(
  pub(in crate::api::gateway) fn transaction_request_binding(
      request: &RuntimeTransactionRequest,
  ) -> Value {
@@ -1670,7 +1757,7 @@ index e25eb40b..25c5713f 100644
          "source": request.source,
          "account_id": request.account_id,
          "address": request.address.to_ascii_lowercase(),
-@@ -1775,7 +1783,13 @@ pub(in crate::api::gateway) fn transaction_request_binding(
+@@ -1775,7 +1799,13 @@ pub(in crate::api::gateway) fn transaction_request_binding(
          "data": request.data,
          "approval_reason": request.approval_reason,
          "metadata": request.metadata,
@@ -1685,7 +1772,7 @@ index e25eb40b..25c5713f 100644
  }
  
  fn validate_approval_snapshot(
-@@ -2977,6 +2991,32 @@ mod exact_signed_transaction_tests {
+@@ -2977,6 +3007,32 @@ mod exact_signed_transaction_tests {
          }
      }
  
@@ -1718,7 +1805,7 @@ index e25eb40b..25c5713f 100644
      #[test]
      fn exact_eip155_signature_binds_reviewed_fields_signer_chain_and_hash() {
          let key = signing_key(0x11);
-@@ -3577,6 +3617,7 @@ mod approved_request_resume_tests {
+@@ -3577,6 +3633,7 @@ mod approved_request_resume_tests {
              to: "0x2222222222222222222222222222222222222222".to_string(),
              value: "0x0".to_string(),
              data: "0x1234".to_string(),
@@ -1726,7 +1813,7 @@ index e25eb40b..25c5713f 100644
              approval_reason: "Creator mint approval".to_string(),
              metadata: json!({ "flow": "protected-content-creator-mint" }),
          };
-@@ -3704,6 +3745,7 @@ mod approved_request_resume_tests {
+@@ -3704,6 +3761,7 @@ mod approved_request_resume_tests {
              to: "0x2222222222222222222222222222222222222222".to_string(),
              value: "0x0".to_string(),
              data: "0x1234".to_string(),
