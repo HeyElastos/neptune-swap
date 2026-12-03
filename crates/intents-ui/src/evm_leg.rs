@@ -92,6 +92,16 @@ pub fn claim_tx(id: &Word, secret: &Word, label: &str) -> Tx {
     Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::claim(id, secret), gas: Some(CLAIM_GAS), what: format!("Claim {label}") }
 }
 
+/// Posts `premium` (wei) for the lock `id`, which must be made by `lock_by` (docs/premium.md).
+pub fn post_premium_tx(id: &Word, premium: u128, lock_by: u64) -> Tx {
+    Tx { to: HTLC_ADDRESS, value: premium, data: evm_htlc::post_premium(id, lock_by), gas: None, what: "Post the swap premium".into() }
+}
+
+/// Takes `poster`'s unbound premium for the lock `id` back to it.
+pub fn premium_back_tx(id: &Word, poster: &Address) -> Tx {
+    Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::premium_back(id, poster), gas: None, what: "Take back the swap premium".into() }
+}
+
 pub fn refund_tx(id: &Word, label: &str) -> Tx {
     Tx { to: HTLC_ADDRESS, value: 0, data: evm_htlc::refund(id), gas: None, what: format!("Take back {label}") }
 }
@@ -240,6 +250,13 @@ pub async fn check_contract(namespace: &str, token: &str) -> Result<(), String> 
 pub async fn chain_time(namespace: &str, token: &str) -> Result<u64, String> {
     let ret = read(namespace, "eth_call", json!([{ "to": hex(&HTLC_ADDRESS), "data": hex(&evm_htlc::chain_time()) }, "latest"]), token).await?;
     ret.as_str().and_then(parse_hex).as_deref().and_then(evm_htlc::decode_chain_time).ok_or("Chain read: no chain time".into())
+}
+
+/// `poster`'s premium for the lock `id` as the swap contract holds it (all zero: none).
+pub async fn premium_view(namespace: &str, id: &Word, poster: &Address, token: &str) -> Result<evm_htlc::PremiumView, String> {
+    let data = evm_htlc::premiums(&evm_htlc::premium_key(id, poster));
+    let ret = read(namespace, "eth_call", json!([{ "to": hex(&HTLC_ADDRESS), "data": hex(&data) }, "latest"]), token).await?;
+    ret.as_str().and_then(parse_hex).as_deref().and_then(evm_htlc::decode_premium).ok_or("The contract gave no premium.".into())
 }
 
 /// A lock as the swap contract holds it.

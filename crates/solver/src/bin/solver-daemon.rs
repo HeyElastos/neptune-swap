@@ -70,6 +70,9 @@ struct OfferTerms {
     rate_want: Amount,
     min_give: Amount,
     max_give: Amount,
+    /// Wei the NPT giver posts as the premium for the EVM lock it claims (docs/premium.md).
+    #[serde(default)]
+    premium: Option<Amount>,
 }
 
 /// Offers last this long and are republished at half of it.
@@ -351,7 +354,11 @@ fn handle(
         }
         anyhow::ensure!(deals.len() < OPEN_DEALS_MAX, "too many open deals; not quoting");
         // Matched first: an intent for none of our offers spends none of the quote budget.
-        let deliver = offers.iter().zip(ids).find_map(|(t, id)| matches(&offer_of(t, id), &intent.body)).context("the intent takes none of our offers")?;
+        let (deliver, premium) = offers
+            .iter()
+            .zip(ids)
+            .find_map(|(t, id)| Some((matches(&offer_of(t, id), &intent.body)?, t.premium.unwrap_or(Amount::new(0)))))
+            .context("the intent takes none of our offers")?;
         QUOTED.with(|q| {
             let mut q = q.borrow_mut();
             q.retain(|at| now.saturating_sub(*at) < 60);
@@ -363,7 +370,7 @@ fn handle(
         let adds = if intent.body.want.is_npt() { deliver.units() } else { 0 };
         let exposed: u128 = deals.values().map(Deal::npt_exposure).sum::<u128>() + adds;
         anyhow::ensure!(exposed <= NPT_EXPOSURE_MAX, "NPT tied up in open deals is at its cap; not quoting");
-        let (deal, quote) = Deal::quote(intent, deliver, key, net, chains)?;
+        let (deal, quote) = Deal::quote(intent, deliver, premium, key, net, chains)?;
         send_to(carrier, topic, &deal.user, &quote);
         println!("quoted {}…", &deal.intent_digest()[..12]);
         deals.insert(deal.intent_digest().to_string(), deal);

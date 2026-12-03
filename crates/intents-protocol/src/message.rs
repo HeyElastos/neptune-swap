@@ -271,6 +271,10 @@ pub struct Quote {
     /// swaps: sealed into the lock with the note, so a restored solver knows its claim key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_index: Option<u64>,
+    /// The premium (wei of the other chain's native coin) the NPT giver posts on the other
+    /// chain for the lock it will claim there, before that lock is made (docs/premium.md):
+    /// paid back with its claim, to that lock's sender with its refund. Zero: none.
+    pub premium: Amount,
 }
 
 impl Quote {
@@ -297,6 +301,9 @@ impl Quote {
             return Err(Error::invalid("neptune_lock_secs", "outside the gap and the maximum"));
         }
         check_holder("hash_lock", &self.hash_lock, i.want.is_npt())?;
+        if self.premium.units() != 0 && other == Chain::Bitcoin {
+            return Err(Error::invalid("premium", "only on a chain with the swap contract"));
+        }
         check_note_key(&self.note_key, i.give.is_npt())
     }
 }
@@ -451,18 +458,23 @@ impl Message for EvmLocked {
     }
 }
 
-/// When the HTLC on `chain` must refund, given the Neptune HTLC's refund time as read from
-/// its lock script (never from a message) and the quoted duration. Errs when less than the
-/// chain's minimum lock remains: then the NPT receiver does not lock.
-pub fn other_refund_at(chain: Chain, neptune_refund_at: u64, other_lock_secs: u64, now: u64) -> Result<u64, Error> {
-    let at = now
-        .saturating_add(other_lock_secs)
-        .min(neptune_refund_at.saturating_sub(chain.gap_secs()));
+/// When the HTLC on `chain` refunds: a full gap before the Neptune HTLC's refund time as read
+/// from its lock script (never from a message). Fixed by that time alone, so both sides know
+/// the lock's id before it is made (a premium names it). Errs when less than the chain's
+/// minimum lock remains now: then the NPT receiver does not lock.
+pub fn other_refund_at(chain: Chain, neptune_refund_at: u64, now: u64) -> Result<u64, Error> {
+    let at = neptune_refund_at.saturating_sub(chain.gap_secs());
     if at >= now.saturating_add(chain.min_lock_secs()) {
         Ok(at)
     } else {
         Err(Error::invalid("neptune_refund_at", "too close: lock nothing"))
     }
+}
+
+/// The time by which the HTLC on `chain` that refunds at `other_refund_at` must be made for
+/// its premium to bind: the last moment it still leaves the chain's minimum lock.
+pub fn premium_lock_by(chain: Chain, other_refund_at: u64) -> u64 {
+    other_refund_at.saturating_sub(chain.min_lock_secs())
 }
 
 /// Whether the NPT giver may still reveal the secret by claiming the HTLC on `chain` that

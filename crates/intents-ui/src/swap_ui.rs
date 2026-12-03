@@ -30,6 +30,8 @@ const RETRY_MS: u32 = 30_000;
 const RESEND_SECS: u64 = 120;
 /// A submitted Neptune claim or refund not seen on chain after this long is submitted again.
 const RESUBMIT_SECS: u64 = 20 * 60;
+/// Seconds before a premium post or take-back that has not landed is asked again.
+const PREMIUM_RESEND_SECS: u64 = 10 * 60;
 
 struct Ctx {
     token: Option<String>,
@@ -553,6 +555,43 @@ async fn secret_on_either(ns: &str, id: &evm_htlc::Word, hash_lock: &evm_htlc::W
     }
 }
 
+/// Gives NPT: posts the user's premium for the trader's Base lock before that lock is made
+/// (docs/premium.md). Only while it can still bind, and never once the lock exists.
+async fn post_premium(state: &Shared, swap: &mut Swap, network: &str, token: &str, chain_now: u64, now: u64, waiting: &dyn Fn(String)) -> Result<(), String> {
+    let ns = namespace(swap)?;
+    let (id, poster, lock_by) = swap.premium_terms()?;
+    if evm_leg::premium_view(ns, &id, &poster, token).await?.poster != [0; 20] {
+        return Ok(());
+    }
+    if chain_now + crate::swap::APPROVAL_SECS >= lock_by || swap.premium_sent.is_some_and(|at| now < at + PREMIUM_RESEND_SECS) {
+        return Ok(());
+    }
+    if evm_leg::lock_view(ns, &id, token).await?.sender != [0; 20] {
+        return Ok(());
+    }
+    let account = account_for(state, swap)?;
+    swap.premium_sent = Some(now);
+    save(token, network, swap).await?;
+    evm_leg::send(ns, &account, &evm_leg::post_premium_tx(&id, swap.premium(), lock_by), token, waiting).await?;
+    Ok(())
+}
+
+/// Gives NPT: takes the user's premium back once it can no longer bind (the trader never
+/// locked in time).
+async fn premium_back(state: &Shared, swap: &mut Swap, network: &str, token: &str, chain_now: u64, now: u64, waiting: &dyn Fn(String)) -> Result<(), String> {
+    let ns = namespace(swap)?;
+    let (id, poster, _) = swap.premium_terms()?;
+    let view = evm_leg::premium_view(ns, &id, &poster, token).await?;
+    if view.poster == [0; 20] || view.bound || view.settled || chain_now <= view.lock_by || swap.premium_back_sent.is_some_and(|at| now < at + PREMIUM_RESEND_SECS) {
+        return Ok(());
+    }
+    let account = account_for(state, swap)?;
+    swap.premium_back_sent = Some(now);
+    save(token, network, swap).await?;
+    evm_leg::send(ns, &account, &evm_leg::premium_back_tx(&id, &poster), token, waiting).await?;
+    Ok(())
+}
+
 /// One pass over a swap's current step. `mine` are the messages sealed to it.
 #[allow(clippy::too_many_arguments)]
 async fn step(
@@ -639,6 +678,12 @@ async fn step(
             }
         }
         Step::AwaitEvmLock | Step::CheckEvmLock => {
+            // The premium never holds up the swap: its errors only show.
+            if let (Step::AwaitEvmLock, true, Some(chain_now)) = (swap.step, swap.premium() != 0, chain_now) {
+                if let Err(e) = post_premium(state, swap, network, token, chain_now, now, &waiting).await {
+                    swap.line = format!("Premium: {e}");
+                }
+            }
             for m in mine {
                 if swap.on_evm_locked(m, now).is_ok() {
                     break;
@@ -823,6 +868,20 @@ async fn step(
                 swap.line = "Too late to lock on Base safely; nothing of yours was locked there. The trader's NPT goes back to it.".into();
                 return Ok(());
             }
+            // A quoted premium: the user locks only once the trader's premium for this lock is
+            // posted, in full, still able to bind.
+            if swap.premium() != 0 {
+                let (id, poster, lock_by) = swap.premium_terms()?;
+                let view = evm_leg::premium_view(ns, &id, &poster, token).await?;
+                if !(view.amount >= swap.premium() && view.lock_by >= lock_by && !view.bound && !view.settled) {
+                    if base_clock()?.max(now) + crate::swap::APPROVAL_SECS > lock_by {
+                        swap.step = Step::Failed;
+                        swap.line = "The trader posted no premium in time; nothing of yours was locked on Base. The trader's NPT goes back to it.".into();
+                        return Ok(());
+                    }
+                    return Err("Waiting for the trader's premium on Base…".into());
+                }
+            }
             // The trader's NPT lock checked again right before ours goes out: still there, deep,
             // and spendable (its membership proof verifies: a block composer can freeze a lock).
             let again = provider("htlc_check", network, swap.npt_check_request()?, token).await?;
@@ -961,6 +1020,11 @@ async fn step(
             }
         }
         Step::RefundingNpt => {
+            if let (true, Some(chain_now)) = (swap.premium() != 0, chain_now) {
+                if let Err(e) = premium_back(state, swap, network, token, chain_now, now, &waiting).await {
+                    swap.line = format!("Premium: {e}");
+                }
+            }
             if let Some(id) = swap.job.clone() {
                 match job(network, &id, token).await {
                     Job::Proving => return Ok(()),

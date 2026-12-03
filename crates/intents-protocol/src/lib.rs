@@ -53,14 +53,14 @@ mod tests;
 pub use canonical::to_canonical_bytes;
 pub use did::DidKey;
 pub use error::Error;
-pub use message::{may_reveal, other_refund_at, reveal_clock, MAX_VIEW_AGE_SECS, Accept, Amount, Asset, Chain, EvmLocked, Intent, Message, NptLocked, Quote, ASSETS};
+pub use message::{may_reveal, other_refund_at, premium_lock_by, reveal_clock, MAX_VIEW_AGE_SECS, Accept, Amount, Asset, Chain, EvmLocked, Intent, Message, NptLocked, Quote, ASSETS};
 pub use message::asset_row;
 pub use signed::{decode, Decoded, Net, Signed};
 pub use offer::{mul_div, Offer, DEALS_TOPIC_MAIN, DEALS_TOPIC_TEST, OFFERS_TOPIC_MAIN, OFFERS_TOPIC_TEST};
 pub use seal::{open, seal, MAX_SEALED_BYTES};
 
 /// The protocol version every message carries in its `v` field.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Largest encoded envelope a peer accepts. Anything larger is dropped unread.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;

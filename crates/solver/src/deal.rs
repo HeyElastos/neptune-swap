@@ -16,10 +16,10 @@
 
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::SigningKey;
-use evm_htlc::{decode_lock, hex, parse_address, parse_hex, parse_word, Address, LockView, Word, HTLC_ADDRESS};
+use evm_htlc::{decode_lock, decode_premium, hex, parse_address, parse_hex, parse_word, Address, LockView, PremiumView, Word, HTLC_ADDRESS};
 use evm_signer::{Node, Wallet};
 use intents_protocol::{
-    asset_row, decode, may_reveal, other_refund_at, reveal_clock, MAX_VIEW_AGE_SECS, NPT_SETTLED_DEPTH, Accept, Amount, Chain, Decoded, EvmLocked, Intent, Message, Net, NptLocked, Offer, Quote,
+    asset_row, decode, may_reveal, other_refund_at, premium_lock_by, reveal_clock, MAX_VIEW_AGE_SECS, NPT_SETTLED_DEPTH, Accept, Amount, Chain, Decoded, EvmLocked, Intent, Message, Net, NptLocked, Offer, Quote,
     Signed, NEPTUNE_SETTLE_SECS, NPT_FEE, NPT_MIN_DEPTH, NPT_NEVER_LANDED_MS, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,11 @@ const NEPTUNE_SPARE_SECS: u64 = 3600;
 const CLAIM_RESEND_SECS: u64 = 10 * 60;
 /// Seconds before the solver's EVM lock that has not landed is sent again.
 const LOCK_RESEND_SECS: u64 = 10 * 60;
+/// Seconds before a premium post or take-back that has not landed is sent again.
+const PREMIUM_RESEND_SECS: u64 = 10 * 60;
+/// The solver locks for a premium only while this much is left before its `lockBy`, so the
+/// lock lands in time for the premium to bind.
+const PREMIUM_LAND_SECS: u64 = 5 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +126,12 @@ pub struct Deal {
     /// its own, which says ours was lost.
     #[serde(default)]
     pub last_sent: Option<String>,
+    /// The solver gives NPT: when its premium for the user's EVM lock was last posted, and
+    /// when it was last asked back (unbound past its `lockBy`).
+    #[serde(default)]
+    premium_sent: Option<u64>,
+    #[serde(default)]
+    premium_back_sent: Option<u64>,
     pub line: String,
 }
 
@@ -158,7 +169,8 @@ pub fn matches(offer: &Offer, intent: &Intent) -> Option<Amount> {
 impl Deal {
     /// Quotes `intent` (already decoded and checked) at `deliver`. Returns the deal and the
     /// signed quote to seal to the user.
-    pub fn quote(intent: Decoded<Intent>, deliver: Amount, key: &SigningKey, net: Net, c: &Chains) -> Result<(Self, Vec<u8>)> {
+    /// `premium`: wei the NPT giver posts for the EVM lock it claims (docs/premium.md).
+    pub fn quote(intent: Decoded<Intent>, deliver: Amount, premium: Amount, key: &SigningKey, net: Net, c: &Chains) -> Result<(Self, Vec<u8>)> {
         let i = &intent.body;
         let other = i.other_chain();
         ensure!(other.is_evm(), "this solver trades EVM assets only");
@@ -194,6 +206,7 @@ impl Deal {
             // Named when the solver receives NPT.
             note_key: (!solver_gives_npt).then(|| key_info["note_key"].as_str().map(str::to_string)).flatten(),
             note_index: (!solver_gives_npt).then_some(claim_index),
+            premium,
         };
         let (quote, bytes) = sign(&body, key, net)?;
         quote.body.answers(&intent)?;
@@ -222,6 +235,8 @@ impl Deal {
             evm_refund_sent: None,
             absent_since: None,
             last_sent: None,
+            premium_sent: None,
+            premium_back_sent: None,
             line: "quoted".into(),
         };
         deal.save(c)?;
@@ -388,7 +403,7 @@ impl Deal {
         // The refund time is fixed once: a retry after a lock that did land must find that
         // lock, never make a second one the user could also claim.
         if self.evm_refund_after == 0 {
-            self.evm_refund_after = other_refund_at(other, self.neptune_refund_ms / 1000, self.quote.body.other_lock_secs, c.evm.now()?)?;
+            self.evm_refund_after = other_refund_at(other, self.neptune_refund_ms / 1000, c.evm.now()?)?;
         }
         let id = self.planned_evm_id(c)?;
         // Recorded and kept before anything goes out: from here the deal is driven by what the
@@ -429,6 +444,23 @@ impl Deal {
         if self.watch_only {
             self.line = "watching for an EVM lock an earlier run may have sent".into();
             return Ok(None);
+        }
+        // A quoted premium: the first lock goes out only once the user's premium for it is
+        // posted, and only while it lands in time for the premium to bind.
+        if self.lock_sent.is_none() && self.quote.body.premium.units() != 0 {
+            let lock_by = premium_lock_by(self.intent.body.other_chain(), self.evm_refund_after);
+            let receiver = parse_address(&accept.body.claim_key).context("the user's EVM key")?;
+            let premium = premium_view(c.evm, &id, &receiver)?;
+            let ready = premium.amount >= self.quote.body.premium.units() && premium.lock_by >= lock_by && !premium.settled;
+            if chain_now + PREMIUM_LAND_SECS > lock_by {
+                self.stage = Stage::Failed;
+                self.line = if ready { "too late to lock for the user's premium; nothing locked".into() } else { "the user posted no premium in time; nothing locked".into() };
+                return Ok(None);
+            }
+            if !ready {
+                self.line = "waiting for the user's premium".into();
+                return Ok(None);
+            }
         }
         let want = &self.intent.body.want;
         let token = token_of(want.chain, &want.symbol)?;
@@ -488,9 +520,52 @@ impl Deal {
         Ok(())
     }
 
+    /// The solver gives NPT: the id the user's EVM lock will have, from the accepted terms
+    /// and our NPT lock's refund time, and the time it must be made by for a premium to bind.
+    fn user_lock_id(&self) -> Result<(Word, u64)> {
+        let accept = self.accept()?;
+        let give = &self.intent.body.give;
+        let token = token_of(give.chain, &give.symbol)?;
+        let sender = parse_address(&accept.body.refund_key).context("the user's EVM key")?;
+        let receiver = parse_address(&self.quote.body.claim_key).context("our EVM key")?;
+        let hash_lock = parse_word(self.quote.body.hash_lock.as_deref().context("hash lock")?).context("hash lock")?;
+        let other = self.intent.body.other_chain();
+        let refund_after = (self.neptune_refund_ms / 1000).saturating_sub(other.gap_secs());
+        let id = evm_htlc::lock_id(&sender, &receiver, &token, self.intent.body.give_amount.units(), &hash_lock, refund_after);
+        Ok((id, premium_lock_by(other, refund_after)))
+    }
+
+    /// The solver gives NPT: posts its premium for the user's EVM lock before that lock is
+    /// made, and takes it back once it can no longer bind (the user never locked in time).
+    fn drive_premium(&mut self, c: &Chains) -> Result<()> {
+        let (id, lock_by) = self.user_lock_id()?;
+        let premium = premium_view(c.evm, &id, &c.wallet.address)?;
+        let chain_now = c.evm.now()?;
+        let due = |at: Option<u64>| at.is_none_or(|at| now_secs() >= at + PREMIUM_RESEND_SECS);
+        if premium.poster == [0; 20] {
+            if chain_now < lock_by && due(self.premium_sent) && lock_view(c.evm, &id)?.sender == [0; 20] {
+                self.premium_sent = Some(now_secs());
+                self.save(c)?;
+                c.evm.broadcast(c.wallet, &HTLC_ADDRESS, self.quote.body.premium.units(), evm_htlc::post_premium(&id, lock_by))?;
+                self.line = "NPT locked; premium posted; waiting for the user's EVM lock".into();
+            }
+        } else if !premium.bound && !premium.settled && chain_now > premium.lock_by && due(self.premium_back_sent) {
+            self.premium_back_sent = Some(now_secs());
+            self.save(c)?;
+            c.evm.broadcast(c.wallet, &HTLC_ADDRESS, 0, evm_htlc::premium_back(&id, &c.wallet.address))?;
+        }
+        Ok(())
+    }
+
     /// One pass of whatever the deal waits for on chain.
     pub fn poll(&mut self, key: &SigningKey, net: Net, c: &Chains) -> Result<Option<Vec<u8>>> {
         let now = now_secs();
+        // The premium never holds up a claim or refund: its errors only show.
+        if self.stage == Stage::AwaitEvm && self.quote.body.premium.units() != 0 {
+            if let Err(e) = self.drive_premium(c) {
+                self.line = format!("premium: {e:#}");
+            }
+        }
         match self.stage {
             Stage::Quoted if now > self.quote.body.expires_at + 60 => {
                 self.stage = Stage::Failed;
@@ -815,6 +890,13 @@ pub fn endpoint_chain(chain_id: u64) -> Option<Chain> {
     }
 }
 
+/// `poster`'s premium for the lock `id` (all zero when none was posted).
+pub fn premium_view(evm: &Node, id: &Word, poster: &Address) -> Result<PremiumView> {
+    let data = evm_htlc::premiums(&evm_htlc::premium_key(id, poster));
+    let ret = evm.call("eth_call", json!([{ "to": hex(&HTLC_ADDRESS), "data": hex(&data) }, "latest"]))?;
+    ret.as_str().and_then(parse_hex).as_deref().and_then(decode_premium).context("not a premium")
+}
+
 pub fn lock_view(evm: &Node, id: &Word) -> Result<LockView> {
     let ret = evm.call("eth_call", json!([{ "to": hex(&HTLC_ADDRESS), "data": hex(&evm_htlc::locks(id)) }, "latest"]))?;
     ret.as_str().and_then(parse_hex).as_deref().and_then(decode_lock).context("not a lock")
@@ -883,6 +965,7 @@ mod tests {
             expires_at: 2_000_000_000,
             note_key: Some("5e".repeat(32)),
             note_index: Some(3),
+            premium: Amount::new(7),
         };
         Deal {
             stage: Stage::AwaitClaim,
@@ -908,6 +991,8 @@ mod tests {
             evm_refund_sent: None,
             absent_since: None,
             last_sent: None,
+            premium_sent: Some(4),
+            premium_back_sent: None,
             line: "EVM locked".into(),
         }
     }

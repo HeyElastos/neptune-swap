@@ -53,5 +53,28 @@ always leaves the claimer that long.
 
 ## Size
 
-The quote names the premium (wei). The solver prices it from the option the deal hands out:
-a share of the amount for the time the lock stays open. The app shows it before accepting.
+The quote names the premium (wei; zero for none). The solver sets it per offer (`premium` in
+its config) and prices it from the option the deal hands out. The app shows it before
+accepting and refuses a quote that asks the user for more than `MAX_PREMIUM_WEI`.
+
+## Who does what
+
+| | NPT → ETH/USDC (the user posts) | ETH/USDC → NPT (the solver posts) |
+|---|---|---|
+| Posted | by the app while it waits for the solver's lock, through Wallet | by the solver once its NPT lock is asked for |
+| Checked before the Base lock | by the solver (`premium_view`): amount, `lockBy`, unbound | by the app: the same |
+| Not there in time | the solver locks nothing; the user refunds its NPT | the app locks nothing; the solver refunds its NPT |
+| Taken back when unbound | by the app while it refunds its NPT | by the solver while it waits for the user's lock |
+
+Both sides lock only while the lock still lands by `lockBy` (5 min to spare for the solver, an
+approval's 10 min for the app). Tested end to end both ways on the local chains
+(`crates/intents-ui/tests/swap_e2e.rs`); the payouts in every case by the contract's unit and
+invariant tests.
+
+## Open
+
+- The app takes an unbound premium back only while it refunds its NPT. One left unbound
+  otherwise (a solver that locked after `lockBy`) stays in the contract until someone calls
+  `premiumBack`, which anyone may do at any time and which always pays the poster.
+- Only the primary Base source is read for the premium: a source that lies about it can make
+  a side lock without its protection, never lose its principal.

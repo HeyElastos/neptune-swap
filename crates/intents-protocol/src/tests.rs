@@ -71,6 +71,7 @@ fn quote_for(intent: &Intent) -> Quote {
         expires_at: NOW + 120,
         note_key: intent.give.is_npt().then(|| "5e".repeat(32)),
         note_index: intent.give.is_npt().then_some(7),
+        premium: Amount::new(5),
     }
 }
 
@@ -252,19 +253,18 @@ fn timeouts_fit_the_other_chain_and_stay_bounded() {
     assert!(huge.answers(&i).is_err());
 }
 
-/// The receiver's lock refunds a full gap before the Neptune lock as it is on chain,
-/// however late the giver locked; too late, and it locks nothing.
+/// The receiver's lock refunds a full gap before the Neptune lock as it is on chain, the
+/// same time whenever it is made; too late, and it locks nothing.
 #[test]
 fn the_other_refund_follows_the_neptune_lock_on_chain() {
     let eth = Chain::Ethereum;
     let neptune_refund_at = NOW + 7 * H;
-    let at = other_refund_at(eth, neptune_refund_at, 2 * H, NOW).unwrap();
-    assert_eq!(at, NOW + 2 * H);
-    let late = NOW + 2 * H;
-    let at = other_refund_at(eth, neptune_refund_at, 2 * H, late).unwrap();
-    assert_eq!(at, neptune_refund_at - eth.gap_secs());
-    assert!(other_refund_at(eth, neptune_refund_at, 2 * H, late + 1).is_err());
-    assert!(other_refund_at(Chain::Bitcoin, neptune_refund_at, 6 * H, NOW).is_err());
+    assert_eq!(other_refund_at(eth, neptune_refund_at, NOW).unwrap(), neptune_refund_at - eth.gap_secs());
+    let late = neptune_refund_at - eth.gap_secs() - eth.min_lock_secs();
+    assert_eq!(other_refund_at(eth, neptune_refund_at, late).unwrap(), neptune_refund_at - eth.gap_secs());
+    assert_eq!(premium_lock_by(eth, neptune_refund_at - eth.gap_secs()), late, "a premium binds until then");
+    assert!(other_refund_at(eth, neptune_refund_at, late + 1).is_err());
+    assert!(other_refund_at(Chain::Bitcoin, neptune_refund_at, NOW).is_err());
 }
 
 #[test]

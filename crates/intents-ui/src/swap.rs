@@ -18,7 +18,7 @@
 use ed25519_dalek::SigningKey;
 use evm_htlc::{hex, parse_address, parse_word, Address, LockView, Word};
 use intents_protocol::{
-    decode, may_reveal, other_refund_at, seal, Accept, Chain, Decoded, DidKey, EvmLocked, Intent, Message, Net, NptLocked, Quote, Signed,
+    decode, may_reveal, other_refund_at, premium_lock_by, seal, Accept, Chain, Decoded, DidKey, EvmLocked, Intent, Message, Net, NptLocked, Quote, Signed,
     NPT_FEE, NPT_MIN_DEPTH, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,9 @@ pub const APPROVAL_SECS: u64 = 600;
 /// The longest this app lets a quote lock the user's NPT, and its Base coins: far above what an
 /// honest quote needs (about 8.5 and 2.5 hours), far below the protocol's 48.
 pub const MAX_NPT_LOCK_SECS: u64 = 12 * 3600;
+/// The largest premium this app posts for the user (wei of Base's ETH): a quote asking more
+/// is refused (docs/premium.md).
+pub const MAX_PREMIUM_WEI: u128 = 5_000_000_000_000_000;
 pub const MAX_OTHER_LOCK_SECS: u64 = 6 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +149,12 @@ pub struct Swap {
     /// Gets NPT: the secret, once the trader's claim on Base showed it.
     #[serde(default)]
     pub secret: Option<String>,
+    /// Gives NPT: when the user's premium for the trader's Base lock was last posted, and
+    /// when it was last asked back (unbound: the trader never locked in time).
+    #[serde(default)]
+    pub premium_sent: Option<u64>,
+    #[serde(default)]
+    pub premium_back_sent: Option<u64>,
 }
 
 /// What to do with an accepted swap whose quote expired before its NPT lock was confirmed.
@@ -211,6 +220,8 @@ impl Swap {
             asked_refund_ms: None,
             secret: None,
             height_at_accept: None,
+            premium_sent: None,
+            premium_back_sent: None,
         };
         Ok((swap, sealed))
     }
@@ -301,10 +312,51 @@ impl Swap {
         if held > most {
             return Err(format!("The trader's quote would lock your coins for {} hours; this app allows {} at most.", held.div_ceil(3600), most / 3600));
         }
+        let premium = quote.body.premium.units();
+        if self.gives_npt && premium > MAX_PREMIUM_WEI {
+            return Err("The trader's quote asks a larger premium than this app posts.".into());
+        }
         self.quote = Some(quote);
         self.step = Step::Quoted;
         self.line = format!("Quote received and checked. If the trade does not complete, your coins come back within {} hours.", held.div_ceil(3600));
+        if premium != 0 {
+            let eth = crate::intent::ASSETS.iter().find(|a| a.symbol == "ETH").map(|a| crate::offers_ui::to_text(premium, a)).unwrap_or_default();
+            self.line += &if self.gives_npt {
+                format!(" You post a premium of {eth} ETH on Base: it comes back when you claim, and goes to the trader only if you walk away after it locked.")
+            } else {
+                format!(" The trader posts a premium of {eth} ETH on Base: it is yours if the trader walks away after you locked.")
+            };
+        }
         Ok(())
+    }
+
+    /// The premium the quote names (wei), zero for none.
+    pub fn premium(&self) -> u128 {
+        self.quote.as_ref().map_or(0, |q| q.body.premium.units())
+    }
+
+    /// The Base lock the premium covers, who posts it and until when that lock must be made
+    /// for it to bind: the trader's lock (the user posts) when the user gives NPT, the user's
+    /// own (the trader posts) when it gets NPT. Its terms follow from the accepted quote and
+    /// the NPT lock's refund time (`other_refund_at`), so it is named before it is made.
+    pub fn premium_terms(&self) -> Result<(Word, Address, u64), String> {
+        let quote = self.quote()?;
+        let other = self.other();
+        let me = parse_address(self.account.as_deref().ok_or("no account")?).ok_or("account")?;
+        if self.gives_npt {
+            let refund_ms = self.neptune_refund_ms.or(self.asked_refund_ms).ok_or("no NPT refund time")?;
+            let refund_after = (refund_ms / 1000).saturating_sub(other.gap_secs());
+            let solver = parse_address(&quote.body.refund_key).ok_or("the trader's Base key")?;
+            let want = &self.intent.body.want;
+            let token = evm_leg::token_of(want.chain, &want.symbol)?.unwrap_or([0; 20]);
+            let hash_lock = parse_word(self.accept_msg()?.body.hash_lock.as_deref().ok_or("no hash lock")?).ok_or("hash lock")?;
+            let id = evm_htlc::lock_id(&solver, &me, &token, quote.body.want_amount.units(), &hash_lock, refund_after);
+            Ok((id, me, premium_lock_by(other, refund_after)))
+        } else {
+            let refund_after = self.evm_refund_after.ok_or("no refund time")?;
+            let solver = parse_address(&quote.body.claim_key).ok_or("the trader's Base key")?;
+            Ok((self.planned_evm_id()?, solver, premium_lock_by(other, refund_after)))
+        }
     }
 
     /// What the solver delivers on the user's `want` side, in smallest units.
@@ -613,8 +665,7 @@ impl Swap {
             return Ok(false);
         }
         let refund_ms = reply["refund_after_ms"].as_u64().ok_or("no refund time")?;
-        let quote = self.quote()?;
-        let refund_after = other_refund_at(self.other(), refund_ms / 1000, quote.body.other_lock_secs, now)
+        let refund_after = other_refund_at(self.other(), refund_ms / 1000, now)
             .map_err(|_| "Too little time is left before the trader's NPT refund: not locking.".to_string())?;
         self.neptune_refund_ms = Some(refund_ms);
         self.evm_refund_after = Some(refund_after);
@@ -910,6 +961,7 @@ mod tests {
             expires_at: NOW + 300,
             note_key: gives_npt.then(|| "4d".repeat(32)),
             note_index: gives_npt.then_some(9),
+            premium: Amount::new(1_000),
         }
     }
 
@@ -921,6 +973,27 @@ mod tests {
         let hash_lock = hex(&evm_htlc::hash_lock(&[3u8; 32]))[2..].to_string();
         swap.accept(NEPTUNE_KEY, 0, None, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
         swap
+    }
+
+    /// The premium names the trader's coming Base lock by the id it will have: its refund
+    /// time follows from the NPT lock's alone, and so does the time it must be made by.
+    #[test]
+    fn the_premium_names_the_trader_lock_before_it_is_made() {
+        let mut swap = accepted_giver();
+        let refund_ms = (NOW + 7 * H) * 1000;
+        swap.asked_refund_ms = Some(refund_ms);
+        let (id, poster, lock_by) = swap.premium_terms().unwrap();
+        let refund_after = NOW + 7 * H - Chain::Base.gap_secs();
+        let hash_lock = evm_htlc::hash_lock(&[3u8; 32]);
+        let want = &swap.intent.body.want;
+        let token = evm_leg::token_of(want.chain, &want.symbol).unwrap().unwrap_or([0; 20]);
+        assert_eq!(id, evm_htlc::lock_id(&SOLVER_EVM, &USER, &token, 160_000_000, &hash_lock, refund_after), "the trader's lock as it will be made");
+        assert_eq!((poster, lock_by), (USER, refund_after - Chain::Base.min_lock_secs()));
+        assert_eq!(swap.premium(), 1_000);
+        // A quote that asks more than this app posts is refused.
+        let mut greedy = started(true);
+        let quote = solver_says(&Quote { premium: Amount::new(MAX_PREMIUM_WEI + 1), ..quote_for(&greedy, None) }, &greedy);
+        assert!(greedy.on_quote(&quote, NOW).is_err());
     }
 
     #[test]

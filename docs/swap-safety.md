@@ -28,7 +28,7 @@ shorter one, and the NPT giver reveals the secret by claiming it.
 | Least lock on the other chain | 2 h | `Chain::min_lock_secs` |
 | Gap: other chain's refund before the Neptune refund | ≥ 3 h, plus 2 h to prove and mine a Neptune claim | `gap_secs`, `NEPTUNE_SETTLE_SECS` |
 | Longest Neptune lock | 48 h | `MAX_LOCK_SECS` |
-| The second lock's refund time | `min(now + quoted, Neptune refund − gap)`; if less than the least lock remains, **lock nothing** | `other_refund_at` |
+| The second lock's refund time | `Neptune refund − gap`, fixed by the Neptune lock alone (a premium names that lock in advance); if less than the least lock remains, **lock nothing** | `other_refund_at` |
 | Last moment to reveal | 1 h before the other chain's refund | `claim_margin_secs`, `may_reveal` |
 
 - The Neptune refund time is read from the lock script itself, never from a message.
@@ -46,6 +46,10 @@ shorter one, and the NPT giver reveals the secret by claiming it.
   already public.
 - Neptune's timelock uses the transaction kernel's timestamp; nodes admit it at most about
   60 s ahead of their clock, and a proven kernel's timestamp never goes down.
+
+- A premium (docs/premium.md), posted on Base by the NPT giver for the lock it will claim,
+  prices the free option the timeouts hand it: back with its claim, to the lock's sender with
+  the refund, back to the poster if no lock is made by its `lockBy`.
 
 ## 3. One secret, exactly 32 bytes, on both sides
 
