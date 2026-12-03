@@ -6,7 +6,9 @@ pragma solidity 0.8.28;
 /// script checks, so one secret opens both legs. A lock is claimable by its receiver with the
 /// secret strictly before `refundAfter`, and refundable to its sender from `refundAfter` on.
 /// Claiming publishes the secret in the `Claimed` event; that is how the other side learns it.
-/// There is no owner, no fee and no upgrade path.
+/// A lock's receiver may post a premium (ETH) for the lock before it is made: paid back with
+/// the claim, paid to the sender with the refund, and back to its poster if no lock is made by
+/// its `lockBy` (docs/premium.md). There is no owner, no fee and no upgrade path.
 contract NeptuneHtlc {
     /// In this order `token`, `refundAfter` and `spent` share one storage slot: five, not six.
     struct Lock {
@@ -21,7 +23,21 @@ contract NeptuneHtlc {
         bytes32 hashLock;
     }
 
+    /// A premium for a lock not yet made. `bound` once the lock is made by `lockBy`.
+    struct Premium {
+        address poster;
+        uint64 lockBy;
+        bool bound;
+        bool settled;
+        uint256 amount;
+    }
+
     mapping(bytes32 => Lock) public locks;
+    /// By `premiumKey(lock id, poster)`: nobody can take another poster's place for a lock.
+    mapping(bytes32 => Premium) public premiums;
+    /// Premiums an address would not take when a claim or refund paid them: never a reason for
+    /// that claim or refund to fail. Taken with `withdrawOwed`.
+    mapping(address => uint256) public owed;
 
     event Locked(
         bytes32 indexed id,
@@ -34,6 +50,8 @@ contract NeptuneHtlc {
     );
     event Claimed(bytes32 indexed id, bytes32 preimage);
     event Refunded(bytes32 indexed id);
+    event PremiumPosted(bytes32 indexed id, address indexed poster, uint256 amount, uint64 lockBy);
+    event PremiumPaid(bytes32 indexed id, address indexed to, uint256 amount);
 
     error InvalidLock();
     error LockExists();
@@ -43,6 +61,10 @@ contract NeptuneHtlc {
     error ClaimWindowClosed();
     error RefundNotOpen();
     error TransferFailed();
+    error InvalidPremium();
+    error PremiumExists();
+    error NoSuchPremium();
+    error PremiumNotOpen();
 
     /// @notice The chain's clock, the one refunds follow. Readers that cannot read block headers
     /// (an app reading through its wallet) compare their deadlines against this, never against
@@ -61,6 +83,40 @@ contract NeptuneHtlc {
         uint64 refundAfter
     ) public pure returns (bytes32) {
         return keccak256(abi.encode(sender, receiver, token, amount, hashLock, refundAfter));
+    }
+
+    function premiumKey(bytes32 id, address poster) public pure returns (bytes32) {
+        return keccak256(abi.encode(id, poster));
+    }
+
+    /// @notice Posts the ETH sent as the premium for the lock `id`, which must not exist yet.
+    /// It binds only if `id`'s receiver is the poster and the lock is made by `lockBy`.
+    function postPremium(bytes32 id, uint64 lockBy) external payable {
+        if (msg.value == 0 || lockBy <= block.timestamp) revert InvalidPremium();
+        if (locks[id].sender != address(0)) revert LockExists();
+        bytes32 key = premiumKey(id, msg.sender);
+        if (premiums[key].poster != address(0)) revert PremiumExists();
+        premiums[key] = Premium(msg.sender, lockBy, false, false, msg.value);
+        emit PremiumPosted(id, msg.sender, msg.value, lockBy);
+    }
+
+    /// @notice Returns an unbound premium to its poster once its `lockBy` has passed. Anyone may
+    /// submit it.
+    function premiumBack(bytes32 id, address poster) external {
+        Premium storage p = premiums[premiumKey(id, poster)];
+        if (p.poster == address(0)) revert NoSuchPremium();
+        if (p.settled || p.bound || block.timestamp <= p.lockBy) revert PremiumNotOpen();
+        p.settled = true;
+        emit PremiumPaid(id, poster, p.amount);
+        _pay(address(0), poster, p.amount);
+    }
+
+    /// @notice Pays the caller the premiums it would not take when they were paid.
+    function withdrawOwed() external {
+        uint256 amount = owed[msg.sender];
+        if (amount == 0) revert NoSuchPremium();
+        owed[msg.sender] = 0;
+        _pay(address(0), msg.sender, amount);
     }
 
     /// @notice Locks the ETH sent with the call.
@@ -90,6 +146,7 @@ contract NeptuneHtlc {
         if (sha256(abi.encodePacked(preimage)) != l.hashLock) revert WrongPreimage();
         l.spent = true;
         emit Claimed(id, preimage);
+        _settle(id, l.receiver, l.receiver);
         _pay(l.token, l.receiver, l.amount);
     }
 
@@ -99,6 +156,7 @@ contract NeptuneHtlc {
         if (block.timestamp < l.refundAfter) revert RefundNotOpen();
         l.spent = true;
         emit Refunded(id);
+        _settle(id, l.receiver, l.sender);
         _pay(l.token, l.sender, l.amount);
     }
 
@@ -113,6 +171,20 @@ contract NeptuneHtlc {
         if (locks[id].sender != address(0)) revert LockExists();
         locks[id] = Lock(msg.sender, receiver, token, refundAfter, false, amount, hashLock);
         emit Locked(id, msg.sender, receiver, token, amount, hashLock, refundAfter);
+        Premium storage p = premiums[premiumKey(id, receiver)];
+        if (p.poster != address(0) && block.timestamp <= p.lockBy) p.bound = true;
+    }
+
+    /// Pays the bound premium of lock `id` (posted by its receiver) to `to`, the address the
+    /// same call pays the principal to. One `to` will not take (a token lock's sender that
+    /// refuses ETH) is owed it instead: a premium never makes a claim or refund fail.
+    function _settle(bytes32 id, address receiver, address to) private {
+        Premium storage p = premiums[premiumKey(id, receiver)];
+        if (!p.bound || p.settled) return;
+        p.settled = true;
+        emit PremiumPaid(id, to, p.amount);
+        (bool ok,) = to.call{value: p.amount}("");
+        if (!ok) owed[to] += p.amount;
     }
 
     function _unspent(bytes32 id) private view returns (Lock storage l) {

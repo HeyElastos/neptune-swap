@@ -24,14 +24,14 @@ pub const SALT: Word = [0; 32];
 /// keccak256 of `NeptuneHtlc`'s creation code (`NeptuneHtlc.init.hex`), built from
 /// `contracts/htlc-evm` with its `foundry.toml` (no metadata, so the build is reproducible).
 pub const INIT_CODE_KECCAK: Word = [
-    0x9e, 0x14, 0xa0, 0x1a, 0x09, 0xf8, 0x36, 0x8e, 0xfc, 0xaf, 0x83, 0x51, 0x18, 0x92, 0xcc, 0x09,
-    0x6d, 0x48, 0x11, 0x0a, 0xa9, 0x21, 0xad, 0xec, 0x32, 0xc4, 0x3a, 0xd9, 0x00, 0xcb, 0x01, 0x5c,
+    0x76, 0xed, 0xb2, 0x30, 0xee, 0xb5, 0xfa, 0x2b, 0x6c, 0xf9, 0xaa, 0x1c, 0xd7, 0x0b, 0xd4, 0x12,
+    0x78, 0xd5, 0x2a, 0x09, 0x81, 0xc1, 0x67, 0x35, 0x8a, 0xbd, 0x51, 0x69, 0x5a, 0x56, 0x7b, 0x1a,
 ];
 
 /// keccak256 of the code that creation code leaves deployed (`NeptuneHtlc.runtime.hex`).
 pub const RUNTIME_CODE_KECCAK: Word = [
-    0x8d, 0x89, 0x9b, 0xaf, 0xe7, 0xe6, 0xf6, 0x8b, 0x52, 0x14, 0x93, 0x29, 0x63, 0x5b, 0x68, 0x2f,
-    0x5d, 0xc4, 0xfb, 0x4a, 0x28, 0x47, 0xe2, 0x3f, 0xbd, 0xc6, 0xe0, 0x32, 0x04, 0x87, 0x5d, 0x32,
+    0x26, 0xfd, 0xfe, 0x29, 0xf3, 0xfa, 0x1b, 0x1d, 0x33, 0xe5, 0xad, 0x8b, 0x18, 0x50, 0x7d, 0xcc,
+    0xb3, 0x86, 0x8f, 0xbc, 0xc0, 0x75, 0x4e, 0x5f, 0xc8, 0x4b, 0xf0, 0x64, 0x0f, 0xe9, 0xfb, 0xa6,
 ];
 
 /// **The** swap contract, on every chain: `CREATE2` from [`CREATE2_DEPLOYER`] with [`SALT`]
@@ -41,7 +41,7 @@ pub const RUNTIME_CODE_KECCAK: Word = [
 /// alone would not do: other creation code can write fake locks into storage and then leave
 /// the same runtime code behind.
 pub const HTLC_ADDRESS: Address = [
-    0x87, 0xa6, 0xdc, 0x89, 0x0d, 0x4e, 0x17, 0xcf, 0x25, 0xfa, 0x9c, 0xe3, 0x1c, 0xe9, 0x4b, 0x56, 0x21, 0x77, 0xb2, 0xe4,
+    0x16, 0xdd, 0xb3, 0x7e, 0xea, 0x19, 0x50, 0x8a, 0xd3, 0x13, 0x71, 0x6c, 0xed, 0xde, 0xf8, 0x9f, 0xc3, 0x42, 0x11, 0x7c,
 ];
 
 /// The address `CREATE2` gives creation code with this hash.
@@ -198,6 +198,62 @@ pub fn lock_id(sender: &Address, receiver: &Address, token: &Address, amount: u1
     keccak(&words.concat())
 }
 
+/// `postPremium(id, lockBy)`, sent with the premium (ETH) as value, by the receiver of the
+/// lock `id` before that lock is made (docs/premium.md).
+pub fn post_premium(id: &Word, lock_by: u64) -> Vec<u8> {
+    call("postPremium(bytes32,uint64)", &[*id, uint_word(lock_by.into())])
+}
+
+/// `premiumBack(id, poster)`: an unbound premium back to its poster once its `lockBy` passed.
+pub fn premium_back(id: &Word, poster: &Address) -> Vec<u8> {
+    call("premiumBack(bytes32,address)", &[*id, address_word(poster)])
+}
+
+/// The key the contract keeps `poster`'s premium for lock `id` under (`premiumKey`).
+pub fn premium_key(id: &Word, poster: &Address) -> Word {
+    keccak(&[*id, address_word(poster)].concat())
+}
+
+/// `premiums(key)`: the public getter of a premium.
+pub fn premiums(key: &Word) -> Vec<u8> {
+    call("premiums(bytes32)", &[*key])
+}
+
+/// A premium as `premiums(key)` returns it. An unknown key comes back all zero (`poster` zero).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PremiumView {
+    pub poster: Address,
+    pub lock_by: u64,
+    pub bound: bool,
+    pub settled: bool,
+    pub amount: u128,
+}
+
+pub fn decode_premium(ret: &[u8]) -> Option<PremiumView> {
+    if ret.len() != 5 * 32 {
+        return None;
+    }
+    let small = |i: usize, bytes: usize| -> Option<&[u8]> {
+        let w = &ret[i * 32..(i + 1) * 32];
+        w[..32 - bytes].iter().all(|b| *b == 0).then(|| &w[32 - bytes..])
+    };
+    let flag = |i: usize| -> Option<bool> {
+        match small(i, 1)? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    };
+    // The struct's order: poster, lockBy, bound, settled, amount.
+    Some(PremiumView {
+        poster: small(0, 20)?.try_into().ok()?,
+        lock_by: u64::from_be_bytes(small(1, 8)?.try_into().ok()?),
+        bound: flag(2)?,
+        settled: flag(3)?,
+        amount: u128::from_be_bytes(small(4, 16)?.try_into().ok()?),
+    })
+}
+
 /// A log as a receipt carries it.
 pub struct Log<'a> {
     pub address: &'a Address,
@@ -317,11 +373,30 @@ mod tests {
     }
 
     #[test]
+    fn premium_calls_match_the_contract() {
+        // cast sig "postPremium(bytes32,uint64)", "premiumBack(bytes32,address)", "premiums(bytes32)"
+        assert_eq!(hex(&post_premium(&[0; 32], 1)[..4]), "0xbb84c8bc");
+        assert_eq!(hex(&premium_back(&[0; 32], &[0; 20])[..4]), "0x061aa441");
+        assert_eq!(hex(&premiums(&[0; 32])[..4]), "0x78a3113e");
+        // cast keccak $(cast abi-encode "f(bytes32,address)" 0x11..11 0x22..22)
+        assert_eq!(hex(&premium_key(&[0x11; 32], &[0x22; 20])), "0x45495ab3cf06bad049cda41fd0dd8468d47585a92b3ed93c3c5aaef8c191f892");
+        let mut ret = vec![0u8; 5 * 32];
+        ret[12..32].copy_from_slice(&[0xaa; 20]);
+        ret[32 + 31] = 9;
+        ret[2 * 32 + 31] = 1;
+        ret[4 * 32 + 31] = 5;
+        assert_eq!(decode_premium(&ret), Some(PremiumView { poster: [0xaa; 20], lock_by: 9, bound: true, settled: false, amount: 5 }));
+        ret[3 * 32 + 31] = 2;
+        assert!(decode_premium(&ret).is_none(), "a bool is 0 or 1");
+        assert!(decode_premium(&ret[..32]).is_none());
+    }
+
+    #[test]
     fn the_pinned_address_and_code_are_the_checked_in_build() {
         let init = parse_hex(include_str!("../../../contracts/htlc-evm/NeptuneHtlc.init.hex")).unwrap();
         assert_eq!(keccak(&init), INIT_CODE_KECCAK);
         assert_eq!(create2_address(&CREATE2_DEPLOYER, &SALT, &INIT_CODE_KECCAK), HTLC_ADDRESS);
-        assert_eq!(hex(&HTLC_ADDRESS), "0x87a6dc890d4e17cf25fa9ce31ce94b562177b2e4");
+        assert_eq!(hex(&HTLC_ADDRESS), "0x16ddb37eea19508ad313716ceddef89fc342117c");
         let code = parse_hex(include_str!("../../../contracts/htlc-evm/NeptuneHtlc.runtime.hex")).unwrap();
         assert!(is_htlc_code(&code));
         assert!(!is_htlc_code(&code[1..]));

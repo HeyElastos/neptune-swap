@@ -28,7 +28,28 @@ contract Handler {
         uint256 amount;
         bytes32 secret;
         uint64 refundAfter;
+        /// The receiver's premium for this lock, and whether it bound (posted before the lock,
+        /// the lock made by its lockBy).
+        uint256 premium;
+        bool bound;
     }
+
+    /// A lock its receiver posted a premium for, not made yet.
+    struct Planned {
+        Open o;
+        uint64 lockBy;
+    }
+
+    /// Premiums that did not bind, not yet taken back: (lock id, poster, amount, lockBy).
+    struct Loose {
+        bytes32 id;
+        address poster;
+        uint256 amount;
+        uint64 lockBy;
+    }
+
+    Planned[] public planned;
+    Loose[] public loose;
 
     Open[] public open;
     /// Locks already claimed or refunded, with their secrets: spending one again must fail.
@@ -61,10 +82,71 @@ contract Handler {
         bytes32 hashLock = sha256(abi.encodePacked(secret));
         HEVM.prank(sender);
         try htlc.lock{value: amount}(receiver, hashLock, refundAfter) returns (bytes32 id) {
-            open.push(Open(id, sender, receiver, amount, secret, refundAfter));
+            open.push(Open(id, sender, receiver, amount, secret, refundAfter, 0, false));
             expected[sender] -= amount;
             lockedTotal += amount;
         } catch {}
+    }
+
+    /// The receiver of a lock to come posts a premium for it (its terms fixed now).
+    function plan(uint256 from, uint256 to, uint256 amount, bytes32 secret, uint32 duration, uint256 premium, uint32 lockIn) external {
+        address sender = parties[from % 3];
+        address receiver = parties[to % 3];
+        amount = 1 + amount % (expected[sender] / 4 + 1);
+        premium = 1 + premium % (expected[receiver] / 8 + 1);
+        if (premium > expected[receiver]) return;
+        uint64 refundAfter = uint64(block.timestamp) + 1 + uint64(duration % 7 days);
+        uint64 lockBy = uint64(block.timestamp) + 1 + uint64(lockIn % 2 days);
+        bytes32 hashLock = sha256(abi.encodePacked(secret));
+        bytes32 id = htlc.lockId(sender, receiver, address(0), amount, hashLock, refundAfter);
+        HEVM.prank(receiver);
+        try htlc.postPremium{value: premium}(id, lockBy) {
+            expected[receiver] -= premium;
+            lockedTotal += premium;
+            planned.push(Planned(Open(id, sender, receiver, amount, secret, refundAfter, premium, false), lockBy));
+        } catch {}
+    }
+
+    /// Makes a planned lock (maybe past its lockBy, maybe past its refund time: then it fails).
+    function lockPlanned(uint256 which) external {
+        if (planned.length == 0) return;
+        uint256 i = which % planned.length;
+        Planned memory p = planned[i];
+        Open memory o = p.o;
+        planned[i] = planned[planned.length - 1];
+        planned.pop();
+        bool made;
+        if (o.amount <= expected[o.sender]) {
+            HEVM.prank(o.sender);
+            try htlc.lock{value: o.amount}(o.receiver, sha256(abi.encodePacked(o.secret)), o.refundAfter) {
+                made = true;
+            } catch {}
+        }
+        if (made) {
+            expected[o.sender] -= o.amount;
+            lockedTotal += o.amount;
+            o.bound = block.timestamp <= p.lockBy;
+            open.push(o);
+        }
+        if (!o.bound) loose.push(Loose(o.id, o.receiver, o.premium, p.lockBy));
+    }
+
+    /// Takes an unbound premium back: allowed only after its lockBy.
+    function premiumBack(uint256 which, uint256 caller) external {
+        if (loose.length == 0) return;
+        uint256 i = which % loose.length;
+        Loose memory l = loose[i];
+        bool allowed = block.timestamp > l.lockBy;
+        HEVM.prank(parties[caller % 3]);
+        try htlc.premiumBack(l.id, l.poster) {
+            if (!allowed) wrongPayouts++;
+            expected[l.poster] += l.amount;
+            lockedTotal -= l.amount;
+            loose[i] = loose[loose.length - 1];
+            loose.pop();
+        } catch {
+            if (allowed) wrongPayouts++;
+        }
     }
 
     function claim(uint256 which, uint256 caller, bool rightSecret, bytes32 wrong) external {
@@ -78,9 +160,10 @@ contract Handler {
         HEVM.prank(parties[caller % 3]);
         try htlc.claim(o.id, preimage) {
             if (!allowed) wrongPayouts++;
-            if (o.receiver.balance != before + o.amount && o.receiver != parties[caller % 3]) wrongPayouts++;
-            expected[o.receiver] += o.amount;
-            lockedTotal -= o.amount;
+            uint256 premium = o.bound ? o.premium : 0;
+            if (o.receiver.balance != before + o.amount + premium) wrongPayouts++;
+            expected[o.receiver] += o.amount + premium;
+            lockedTotal -= o.amount + premium;
             _close(i);
         } catch {
             if (allowed) wrongPayouts++; // an allowed claim must go through
@@ -95,8 +178,9 @@ contract Handler {
         HEVM.prank(parties[caller % 3]);
         try htlc.refund(o.id) {
             if (!allowed) wrongPayouts++;
-            expected[o.sender] += o.amount;
-            lockedTotal -= o.amount;
+            uint256 premium = o.bound ? o.premium : 0;
+            expected[o.sender] += o.amount + premium;
+            lockedTotal -= o.amount + premium;
             _close(i);
         } catch {
             if (allowed) wrongPayouts++;
@@ -113,6 +197,10 @@ contract Handler {
         } catch {}
         HEVM.prank(parties[caller % 3]);
         try htlc.refund(o.id) {
+            paidTwice++;
+        } catch {}
+        // A settled lock's premium never comes back a second time.
+        try htlc.premiumBack(o.id, o.receiver) {
             paidTwice++;
         } catch {}
     }
@@ -155,7 +243,8 @@ contract NeptuneHtlcInvariantTest {
         targets[0] = address(handler);
     }
 
-    /// The contract holds exactly what is locked and unspent: nothing more, nothing less.
+    /// The contract holds exactly what is locked and unspent, with the premiums not yet paid:
+    /// nothing more, nothing less.
     function invariant_holds_exactly_the_open_locks() public view {
         require(address(htlc).balance == handler.lockedTotal(), "balance != open locks");
     }

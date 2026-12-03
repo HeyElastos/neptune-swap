@@ -71,6 +71,14 @@ contract Reenterer {
     }
 }
 
+/// A lock sender that refuses ETH (a token lock's sender may be such a contract).
+contract RefusesEth {
+    function lockToken(NeptuneHtlc htlc, Token t, uint256 amount, address to, bytes32 h, uint64 at) external returns (bytes32) {
+        t.approve(address(htlc), amount);
+        return htlc.lockToken(address(t), amount, to, h, at);
+    }
+}
+
 contract NeptuneHtlcTest {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     NeptuneHtlc htlc;
@@ -216,5 +224,110 @@ contract NeptuneHtlcTest {
         vm.prank(ALICE);
         vm.expectRevert(NeptuneHtlc.TransferFailed.selector);
         htlc.lockToken(address(fee), 1000, BOB, hashLock, T);
+    }
+
+    // Premiums (docs/premium.md): posted by the lock's receiver before the lock.
+
+    function premiumFor(uint256 amount, uint64 lockBy) internal returns (bytes32 id) {
+        id = htlc.lockId(ALICE, BOB, address(0), 1 ether, hashLock, T);
+        vm.deal(BOB, amount);
+        vm.prank(BOB);
+        htlc.postPremium{value: amount}(id, lockBy);
+    }
+
+    function test_a_premium_comes_back_with_the_claim() public {
+        bytes32 id = premiumFor(0.1 ether, T - 1800);
+        require(lockEth(1 ether) == id, "the id named in advance");
+        eq(address(htlc).balance, 1.1 ether, "both held");
+        htlc.claim(id, SECRET);
+        eq(BOB.balance, 1.1 ether, "principal and premium to the claimer");
+        eq(address(htlc).balance, 0, "nothing left");
+        vm.warp(T);
+        vm.expectRevert(NeptuneHtlc.PremiumNotOpen.selector);
+        htlc.premiumBack(id, BOB);
+    }
+
+    function test_a_premium_goes_to_the_sender_with_the_refund() public {
+        bytes32 id = premiumFor(0.1 ether, T - 1800);
+        lockEth(1 ether);
+        vm.warp(T);
+        htlc.refund(id);
+        eq(ALICE.balance, 10.1 ether, "the sender gets the premium of the walk-away");
+        eq(BOB.balance, 0, "nothing back to the poster");
+        vm.expectRevert(NeptuneHtlc.PremiumNotOpen.selector);
+        htlc.premiumBack(id, BOB);
+    }
+
+    function test_an_unused_premium_goes_back_after_lock_by() public {
+        uint64 lockBy = T - 1800;
+        bytes32 id = premiumFor(0.1 ether, lockBy);
+        vm.warp(lockBy);
+        vm.expectRevert(NeptuneHtlc.PremiumNotOpen.selector);
+        htlc.premiumBack(id, BOB); // not before lockBy has passed
+        vm.warp(lockBy + 1);
+        // A lock made late leaves its premium unbound.
+        lockEth(1 ether);
+        htlc.premiumBack(id, BOB);
+        eq(BOB.balance, 0.1 ether, "the poster takes it back");
+        vm.warp(T);
+        htlc.refund(id);
+        eq(ALICE.balance, 10 ether, "the refund pays the principal only");
+        eq(address(htlc).balance, 0, "nothing left");
+    }
+
+    function test_only_the_receivers_premium_binds() public {
+        bytes32 id = htlc.lockId(ALICE, BOB, address(0), 1 ether, hashLock, T);
+        address other = address(0x0DD);
+        vm.deal(other, 1 ether);
+        vm.prank(other);
+        htlc.postPremium{value: 0.1 ether}(id, T - 1800);
+        premiumFor(0.2 ether, T - 1800); // another poster cannot block the receiver's
+        lockEth(1 ether);
+        vm.warp(T);
+        htlc.refund(id);
+        eq(ALICE.balance, 10.2 ether, "only the receiver's premium is paid out");
+        htlc.premiumBack(id, other);
+        eq(other.balance, 1 ether, "the stranger's comes back");
+    }
+
+    function test_bad_premiums_are_refused() public {
+        bytes32 id = htlc.lockId(ALICE, BOB, address(0), 1 ether, hashLock, T);
+        vm.deal(BOB, 1 ether);
+        vm.prank(BOB);
+        vm.expectRevert(NeptuneHtlc.InvalidPremium.selector);
+        htlc.postPremium{value: 0}(id, T);
+        vm.prank(BOB);
+        vm.expectRevert(NeptuneHtlc.InvalidPremium.selector);
+        htlc.postPremium{value: 0.1 ether}(id, uint64(block.timestamp));
+        vm.prank(BOB);
+        htlc.postPremium{value: 0.1 ether}(id, T);
+        vm.prank(BOB);
+        vm.expectRevert(NeptuneHtlc.PremiumExists.selector);
+        htlc.postPremium{value: 0.1 ether}(id, T);
+        vm.expectRevert(NeptuneHtlc.NoSuchPremium.selector);
+        htlc.premiumBack(id, ALICE);
+        lockEth(1 ether);
+        address other = address(0x0DD);
+        vm.deal(other, 1 ether);
+        vm.prank(other);
+        vm.expectRevert(NeptuneHtlc.LockExists.selector);
+        htlc.postPremium{value: 0.1 ether}(id, T); // never for a lock already made
+    }
+
+    function test_a_sender_that_refuses_eth_is_owed_the_premium() public {
+        Token usdc = new Token();
+        RefusesEth sender = new RefusesEth();
+        usdc.mint(address(sender), 100e6);
+        bytes32 id = htlc.lockId(address(sender), BOB, address(usdc), 100e6, hashLock, T);
+        vm.deal(BOB, 1 ether);
+        vm.prank(BOB);
+        htlc.postPremium{value: 0.1 ether}(id, T - 1800);
+        sender.lockToken(htlc, usdc, 100e6, BOB, hashLock, T);
+        vm.warp(T);
+        htlc.refund(id); // the premium must not make the refund fail
+        eq(usdc.balanceOf(address(sender)), 100e6, "tokens refunded");
+        eq(htlc.owed(address(sender)), 0.1 ether, "the premium is owed");
+        vm.expectRevert(NeptuneHtlc.NoSuchPremium.selector);
+        htlc.withdrawOwed(); // nothing owed to the caller
     }
 }
