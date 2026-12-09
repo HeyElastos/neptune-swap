@@ -420,7 +420,7 @@ mod tests {
             v: 4, intent: "22".repeat(32), want_amount: Amount::new(1), other_lock_secs: 7_200, neptune_lock_secs: 30_000,
             hash_lock: Some("33".repeat(32)), claim_key: "44".repeat(20), refund_key: "55".repeat(40), expires_at: 9, note_key: None, note_index: None, premium: Amount::new(0),
         };
-        let accept = Accept { v: 4, quote: "66".repeat(32), hash_lock: None, claim_key: "77".repeat(40), refund_key: "88".repeat(20), note_key: Some("99".repeat(32)) };
+        let accept = Accept { v: 4, quote: "66".repeat(32), hash_lock: None, claim_key: "77".repeat(40), refund_key: "88".repeat(20), note_key: Some("99".repeat(32)), claim_to: None };
         let decoded = |body: Value| json!({ "body": body, "signer": signer.to_string(), "digest": "aa".repeat(32) });
         let sent = json!({
             "gives_npt": false, "lock_broadcast": true, "note": note, "from_height": 1, "evm_id": evm_htlc::hex(&[7; 32]), "evm_refund_after": 1_000,

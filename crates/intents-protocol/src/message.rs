@@ -345,6 +345,13 @@ pub struct Accept {
     /// carries the note sealed to it, so the user's seed alone can still claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_key: Option<String>,
+    /// Where a claim of the NPT lock pays the user when no key of the user's signs it (a JSON
+    /// object; light-core's `ClaimToTerms`, docs/watchtower.md): here when the user receives
+    /// NPT. The solver's lock carries a claim-to variant for each fee step, so a watcher
+    /// holding no key can claim for the user, only to the user. The user's wallet takes the
+    /// lock only with exactly these terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_to: Option<serde_json::Value>,
 }
 
 impl Accept {
@@ -363,7 +370,12 @@ impl Accept {
         check_key("claim_key", &self.claim_key, intent.body.want.chain)?;
         check_key("refund_key", &self.refund_key, intent.body.give.chain)?;
         check_holder("hash_lock", &self.hash_lock, intent.body.give.is_npt())?;
-        check_note_key(&self.note_key, intent.body.want.is_npt())
+        check_note_key(&self.note_key, intent.body.want.is_npt())?;
+        match (self.claim_to.is_some(), intent.body.want.is_npt()) {
+            (true, true) | (false, false) => Ok(()),
+            (false, true) => Err(Error::invalid("claim_to", "missing: the NPT receiver names it")),
+            (true, false) => Err(Error::invalid("claim_to", "only the NPT receiver names it")),
+        }
     }
 }
 
@@ -374,7 +386,11 @@ impl Message for Accept {
         check_version(self.v)?;
         check_hex("quote", &self.quote, 64)?;
         check_hash_lock(&self.hash_lock)?;
-        check_note_key_hex(&self.note_key)
+        check_note_key_hex(&self.note_key)?;
+        if self.claim_to.as_ref().is_some_and(|c| !c.is_object()) {
+            return Err(Error::invalid("claim_to", "not an object"));
+        }
+        Ok(())
     }
 }
 

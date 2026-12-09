@@ -383,8 +383,10 @@ impl Swap {
     /// and its `swap_id` (`htlc_prepare`). `account` is the user's Base account.
     ///
     /// `note_key` is the provider's note key at `claim_index`: a user who receives NPT names
-    /// it, and the NPT lock carries its note sealed to it.
-    pub fn accept(&mut self, neptune_key: &str, claim_index: u64, note_key: Option<&str>, prepared: Option<(&str, &str)>, account: &Address, now: u64) -> Result<Vec<u8>, String> {
+    /// it, and the NPT lock carries its note sealed to it. With it go the provider's claim-to
+    /// terms for that key (`claim_to`): the lock carries their variants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept(&mut self, neptune_key: &str, claim_index: u64, note_key: Option<&str>, claim_to: Option<&Value>, prepared: Option<(&str, &str)>, account: &Address, now: u64) -> Result<Vec<u8>, String> {
         if self.step != Step::Quoted {
             return Err("no quote to accept".into());
         }
@@ -396,7 +398,8 @@ impl Swap {
             (None, neptune_key.to_string(), no0x(account))
         };
         let note_key = if self.gives_npt { None } else { Some(note_key.ok_or("the NPT receiver names its note key")?.to_string()) };
-        let body = Accept { v: PROTOCOL_VERSION, quote: quote.digest.clone(), hash_lock, claim_key, refund_key, note_key };
+        let claim_to = if self.gives_npt { None } else { Some(claim_to.filter(|c| c.is_object()).ok_or("the NPT receiver names its claim-to terms")?.clone()) };
+        let body = Accept { v: PROTOCOL_VERSION, quote: quote.digest.clone(), hash_lock, claim_key, refund_key, note_key, claim_to };
         let (accept, sealed) = self.sign_and_seal(&body, &self.solver.clone(), now)?;
         accept.body.answers(&accept.signer, &self.intent, &quote, now).map_err(|e| e.to_string())?;
         self.accept = Some(accept);
@@ -1035,7 +1038,7 @@ mod tests {
         let quote = solver_says(&quote_for(&swap, None), &swap);
         swap.on_quote(&quote, NOW).unwrap();
         let hash_lock = hex(&evm_htlc::hash_lock(&[3u8; 32]))[2..].to_string();
-        swap.accept(NEPTUNE_KEY, 0, None, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
+        swap.accept(NEPTUNE_KEY, 0, None, None, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
         swap
     }
 
@@ -1127,7 +1130,7 @@ mod tests {
         assert!(swap.on_quote(&impostor, NOW).unwrap_err().contains("someone else"));
         let quote = solver_says(&quote_for(&swap, None), &swap);
         swap.on_quote(&quote, NOW).unwrap();
-        let sealed = swap.accept(NEPTUNE_KEY, 0, None, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
+        let sealed = swap.accept(NEPTUNE_KEY, 0, None, None, Some((&hash_lock, "aabbccddeeff0011")), &USER, NOW).unwrap();
         let accept: Decoded<Accept> = solver_open(&sealed);
         assert_eq!(accept.body.hash_lock.as_deref(), Some(hash_lock.as_str()));
         assert_eq!(accept.body.claim_key, no0x(&USER));
@@ -1231,7 +1234,7 @@ mod tests {
         // The NPT giver (the solver) brings the hash lock; without it the quote is refused.
         assert!(swap.on_quote(&solver_says(&quote_for(&swap, None), &swap), NOW).is_err());
         swap.on_quote(&solver_says(&quote_for(&swap, Some(hash_lock.clone())), &swap), NOW).unwrap();
-        let accept: Decoded<Accept> = solver_open(&swap.accept(NEPTUNE_KEY, 4, Some(&"5e".repeat(32)), None, &USER, NOW).unwrap());
+        let accept: Decoded<Accept> = solver_open(&swap.accept(NEPTUNE_KEY, 4, Some(&"5e".repeat(32)), Some(&json!({ "key_index": 1u64 << 40 })), None, &USER, NOW).unwrap());
         assert_eq!((accept.body.claim_key.as_str(), accept.body.hash_lock.as_ref()), (NEPTUNE_KEY, None));
         assert_eq!(swap.step, Step::AwaitNptLock);
 

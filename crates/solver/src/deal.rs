@@ -375,6 +375,8 @@ impl Deal {
                 "swap_id": self.swap_id,
                 // The lock carries its note sealed to the user's note key.
                 "note_key": self.accept()?.body.note_key,
+                // And a claim-to variant for each fee step, to the user's terms only.
+                "claim_to": self.accept()?.body.claim_to,
             }),
         )?;
         self.note = Some(locked["note"].clone());

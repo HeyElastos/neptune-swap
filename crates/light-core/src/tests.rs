@@ -445,7 +445,7 @@ async fn a_claim_to_pays_the_claimers_wallet_which_finds_its_coin() {
     assert_eq!(claimer.state().issued[0], 0, "the address window did not move");
     let resumed = LightWallet::resume(PHRASE, claimer.state().clone()).unwrap();
     assert_eq!(resumed.balance(u64::MAX).total, "4.7");
-    assert_eq!(resumed.state().claim_to_next, 2);
+    assert_eq!(resumed.state().claim_to_keys.len(), 2);
     // From the phrase alone the coin is not seen until the lock's note names its key.
     let mut restored = wallet_at(&genesis);
     restored.apply_blocks(vec![rpc(&b1)]).unwrap();

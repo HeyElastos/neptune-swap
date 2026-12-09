@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use light_core::neptune_primitives::network::Network;
 use light_core::rpc;
 use intents_protocol::lock_note;
-use light_core::swap::{block_records, hex, hex_bytes, locate, new_secret, record_announcement, spent_in, AdditionRecord, HtlcNote, HtlcSpend, Located, ONE_NOTE_KEY};
+use light_core::swap::{block_records, hex, hex_bytes, locate, new_secret, record_announcement, spent_in, AdditionRecord, ClaimToTerms, HtlcNote, HtlcSpend, Located, ONE_NOTE_KEY};
 use light_core::LightWallet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,6 +89,11 @@ struct Book {
     /// The keys of `spends_by_lock`, oldest first.
     #[serde(default)]
     spends_order: Vec<String>,
+    /// The claim-to terms (docs/watchtower.md) handed out with each claim key, by its index:
+    /// a counterparty's lock for that key is taken only with exactly these. Their keys are
+    /// scanned for coins whenever the wallet loads.
+    #[serde(default)]
+    claim_to: std::collections::BTreeMap<u64, ClaimToTerms>,
 }
 
 /// A lock a counterparty made for this wallet, as its sealed copy on chain says.
@@ -213,12 +218,32 @@ impl Wallets {
     ///
     /// With it comes the note key the NPT giver seals the lock's note to: the key of this
     /// index, or with `one_key` (a solver) one key for all swaps.
-    pub fn htlc_claim_lock(&self, network_id: &str, network: Network, one_key: bool) -> Result<Value> {
-        let wallet = self.load(network_id, network)?.context("no wallet")?;
+    ///
+    /// With `claim_to` (a user who receives NPT) come claim-to terms for the lock, for its
+    /// accept: kept here before they leave, so the lock is checked against them and their coin
+    /// is found.
+    pub fn htlc_claim_lock(&self, network_id: &str, network: Network, one_key: bool, claim_to: bool) -> Result<Value> {
+        let mut wallet = self.load(network_id, network)?.context("no wallet")?;
         let mut book = self.book(network_id)?;
         let index = self.take_index(network_id, &mut book)?;
         let note_key = lock_note::note_public(&wallet.note_key_secret(if one_key { ONE_NOTE_KEY } else { index }));
-        Ok(json!({ "index": index, "claim_lock": wallet.swap_lock(index).to_hex(), "note_key": hex(&note_key) }))
+        let claim_to = if !claim_to {
+            None
+        } else {
+            let terms = wallet.claim_to_terms()?;
+            book.claim_to.insert(index, terms.clone());
+            self.save_book(network_id, &book)?;
+            Some(terms)
+        };
+        Ok(json!({ "index": index, "claim_lock": wallet.swap_lock(index).to_hex(), "note_key": hex(&note_key), "claim_to": claim_to }))
+    }
+
+    /// The claim-to keys this wallet's swaps name: those handed out, and those of the locks for
+    /// it a restore found.
+    pub(crate) fn claim_to_keys(&self, network_id: &str) -> Vec<u64> {
+        let Ok(Some(book)) = self.book_if_any(network_id) else { return vec![] };
+        let received = book.received.iter().filter_map(|r| r.note.claim_to.as_ref());
+        book.claim_to.values().chain(received).map(|t| t.key_index).collect()
     }
 
     /// Makes a swap's secret ahead of its lock and returns the hash lock, for
@@ -249,6 +274,7 @@ impl Wallets {
         refund_after_ms: u64,
         prepared: Option<&str>,
         note_key: Option<(&str, Option<u64>)>,
+        claim_to: Option<ClaimToTerms>,
         now_ms: u64,
         node: &dyn Node,
         proving: Proving,
@@ -267,6 +293,7 @@ impl Wallets {
         let existing = |lock: &Lock| json!({ "swap_id": lock.id, "hash_lock": lock.note.hash_lock, "note": lock.note, "from_height": lock.sent_at_height, "existing": true });
         if let Some(lock) = &earlier {
             ensure!(lock.note.claim_lock.eq_ignore_ascii_case(&claim_lock.to_hex()), "that swap is locked for another claim key");
+            ensure!(lock.note.claim_to == claim_to, "that swap is locked with other claim-to terms");
             // Sent (or being sent): the same lock, with no node asked. A job this process does
             // not know (lost in a restart mid-proof) and never marked sent counts as unsent: the
             // lock is made again from the very same coins below, so if the first did go out its
@@ -341,7 +368,7 @@ impl Wallets {
         let records = |note: &HtlcNote| lock_records(&record_key, &hex(&secret), note, refund_index, note_key);
         let again = earlier.as_ref().map(|l| &l.note);
         let (details, note) =
-            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms, again, again.and_then(|n| n.claim_to.clone()), records)?;
+            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms, again, claim_to, records)?;
         // Searched for from a little below the tip: a block replaced after sending may put
         // the lock lower.
         let from_height = earlier.as_ref().map_or(tip.saturating_sub(intents_protocol::NPT_SEARCH_BACK), |l| l.sent_at_height);
@@ -702,6 +729,10 @@ impl Wallets {
         note.check()?;
         ensure!(note.hash_lock.eq_ignore_ascii_case(hash_lock.trim()), "the lock is under another secret");
         ensure!(note.claim_lock.eq_ignore_ascii_case(&wallet.swap_lock(claim_index).to_hex()), "the lock is not claimable by this wallet");
+        // Exactly the claim-to terms handed out with this key (none, if none were): any other
+        // variant would let whoever holds the secret claim the lock elsewhere.
+        let terms = self.book_if_any(network_id)?.and_then(|b| b.claim_to.get(&claim_index).cloned());
+        ensure!(note.claim_to == terms, "the lock's claim-to terms are not the ones this wallet gave");
         let amount: i128 = amount_nau.trim().parse().context("the amount is not a whole number of nau")?;
         ensure!(note.utxo.get_native_currency_amount().to_nau() == amount, "the lock holds another amount than agreed");
         ensure!(note.refund_after_ms >= least_refund_after_ms, "the lock refunds too early");
@@ -844,9 +875,37 @@ impl Wallets {
                 book.received.push(r);
             }
         }
+        // A lock for this wallet with claim-to terms whose key the wallet did not scan: a claim
+        // to it may lie in blocks the wallet has passed.
+        let unscanned = book.received.iter().filter(|r| r.note.claim_to.as_ref().is_some_and(|t| !wallet.state().claim_to_keys.contains(&t.key_index)));
+        let rescan_from = unscanned.map(|r| r.height).min();
         self.save_book(network_id, &book)?;
+        if let Some(from) = rescan_from {
+            self.scan_again(network_id, network, from, node)?;
+        }
         let _ = fs::remove_file(dir.join("restore.json"));
         Ok(json!({ "done": true, "tip": tip.height, "from_height": first, "own": own, "received": received, "note_keys_searched": searched }))
+    }
+
+    /// Scans the blocks from `from` to the wallet's sync point again with every key the wallet
+    /// now scans (the claim-to keys of the swap file among them), out of order: coins found are
+    /// adopted, and spends marked. Blocks the wallet has not reached are left to its sync, and
+    /// blocks no longer on the wallet's chain to its step back.
+    fn scan_again(&self, network_id: &str, network: Network, from: u64, node: &dyn Node) -> Result<()> {
+        let mut wallet = self.load(network_id, network)?.context("no wallet")?;
+        let Some(sync) = wallet.state().sync.filter(|s| s.height >= from) else { return Ok(()) };
+        let mut batches = vec![];
+        let mut at = from;
+        while at <= sync.height {
+            let to = sync.height.min(at + rpc::MAX_BLOCKS_PER_CALL - 1);
+            batches.push(super::blocks(node, at, to)?);
+            at = to + 1;
+        }
+        if batches.last().and_then(|b| b.last()).map(|b| b.hash()) != Some(sync.hash) {
+            return Ok(());
+        }
+        wallet.apply_unordered_blocks(batches.into_iter().flatten().collect())?;
+        self.save_state(network_id, &wallet)
     }
 }
 
@@ -929,12 +988,12 @@ mod tests {
         receiver.import(NET, NETWORK, &other_phrase, 0, &node).unwrap();
 
         // An imported seed has no swap file: never read as "no swaps".
-        let err = receiver.htlc_claim_lock(NET, NETWORK, false).unwrap_err();
+        let err = receiver.htlc_claim_lock(NET, NETWORK, false, false).unwrap_err();
         assert!(err.downcast_ref::<NoSwapFile>().is_some(), "{err:#}");
         let empty = receiver.htlc_restore(NET, NETWORK, None, &node).unwrap();
         assert_eq!((empty["done"].as_bool(), empty["own"].as_array().map(Vec::len)), (Some(true), Some(0)), "{empty}");
-        let app_key = receiver.htlc_claim_lock(NET, NETWORK, false).unwrap();
-        let solver_key = receiver.htlc_claim_lock(NET, NETWORK, true).unwrap();
+        let app_key = receiver.htlc_claim_lock(NET, NETWORK, false, false).unwrap();
+        let solver_key = receiver.htlc_claim_lock(NET, NETWORK, true, false).unwrap();
         assert_ne!(app_key["note_key"], solver_key["note_key"]);
 
         // Two locks land: one sealed to the app key (index 0), one to the one key with index 1.
@@ -997,6 +1056,77 @@ mod tests {
         }
     }
 
+    /// A user who receives NPT (docs/watchtower.md): its claim key comes with claim-to terms,
+    /// kept in the swap file; a lock for that key is taken only with exactly those terms; a
+    /// claim to the user, made with no key, pays a coin the user's wallet finds, also after
+    /// its swap file is gone and a restore found the lock again.
+    #[test]
+    fn a_lock_is_taken_only_with_the_users_claim_to_terms_whose_coin_the_wallet_finds() {
+        let node = ChainNode::new();
+        node.mine(2);
+        let receiver_root = root("claim-to");
+        let receiver = Wallets::new(Some(receiver_root.clone()));
+        let phrase = light_core::new_phrase().join(" ");
+        receiver.import(NET, NETWORK, &phrase, 0, &node).unwrap();
+        receiver.new_book(NET).unwrap();
+        let key = receiver.htlc_claim_lock(NET, NETWORK, false, true).unwrap();
+        let terms: ClaimToTerms = serde_json::from_value(key["claim_to"].clone()).unwrap();
+        assert_eq!(receiver.htlc_claim_lock(NET, NETWORK, false, false).unwrap()["claim_to"], Value::Null);
+        let index = key["index"].as_u64().unwrap();
+        let note_key: [u8; 32] = hex_bytes(key["note_key"].as_str().unwrap()).unwrap().try_into().unwrap();
+
+        // Locks for the key: with the user's terms, with none, and with another wallet's.
+        let giver = LightWallet::from_phrase(PHRASE, NETWORK).unwrap();
+        let mut stranger = LightWallet::from_phrase(&light_core::new_phrase().join(" "), NETWORK).unwrap();
+        let (secret, hash_lock) = new_secret();
+        let lock = |claim_to: Option<ClaimToTerms>| {
+            let mut n = note(&giver, key["claim_lock"].as_str().unwrap(), &hash_lock);
+            n.claim_to = claim_to;
+            n.utxo = Utxo::new_native_currency(n.htlc().unwrap().program().hash(), NativeCurrencyAmount::coins(5));
+            node.block_with(vec![n.addition_record()], lock_records(&giver.record_key(), &hex(&secret), &n, 0, Some((note_key, None))).unwrap());
+            n
+        };
+        let good = lock(Some(terms.clone()));
+        let none = lock(None);
+        let other = lock(Some(stranger.claim_to_terms().unwrap()));
+        node.mine(1);
+        let nau = good.utxo.get_native_currency_amount().to_nau().to_string();
+        let check = |n: &HtlcNote| receiver.htlc_check(NET, NETWORK, n.clone(), 1, &n.hash_lock, index, &nau, 0, 1, &node);
+        assert_eq!(check(&good).unwrap()["found"], true);
+        for n in [&none, &other] {
+            assert!(check(n).unwrap_err().to_string().contains("claim-to terms"));
+        }
+
+        // A claim to the user, made with no key (by a watcher): the user's wallet finds 4.7.
+        let mut msa = neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator::default();
+        let membership = msa.prove(light_core::neptune_consensus::tasm_lib::prelude::Tip5::hash(&good.utxo), good.sender_randomness, good.receiver_preimage);
+        msa.add(&good.addition_record());
+        let claim = light_core::swap::build_htlc_claim_to(&good, secret, 1, membership, msa, NETWORK, 1_800_000_000_000).unwrap();
+        node.block_with(claim.kernel.outputs.clone(), claim.kernel.announcements.clone());
+        node.mine(1);
+        let balance = |w: &Wallets| {
+            while w.sync(NET, NETWORK, &node).unwrap()["synced_height"].as_u64() != Some(node.tip()) {}
+            w.balance(NET, NETWORK, u64::MAX).unwrap()["balance"]["total"].clone()
+        };
+        assert_eq!(balance(&receiver), "4.7");
+
+        // The same seed in a new folder, no swap file: the coin shows once a restore found the
+        // lock (its note names the claim-to key).
+        let restored_root = root("claim-to-restored");
+        let restored = Wallets::new(Some(restored_root.clone()));
+        restored.import(NET, NETWORK, &phrase, 0, &node).unwrap();
+        assert_eq!(balance(&restored), "0");
+        restored.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        assert!(restored.claim_to_keys(NET).contains(&terms.key_index));
+        assert_eq!(balance(&restored), "4.7");
+        // Asked again, nothing is counted twice.
+        restored.htlc_restore(NET, NETWORK, None, &node).unwrap();
+        assert_eq!(balance(&restored), "4.7");
+        for r in [receiver_root, restored_root] {
+            fs::remove_dir_all(r).unwrap();
+        }
+    }
+
     /// A lock whose proving job was lost in a restart, never marked sent, is not answered as
     /// "existing": it is made again from the very same coins (NS-a908f0-14).
     #[test]
@@ -1019,13 +1149,13 @@ mod tests {
             wallets.import(NET, NETWORK, PHRASE, 0, &node).unwrap();
             wallets.new_book(NET).unwrap();
             let id = wallets.htlc_prepare(NET, NETWORK, tip.timestamp_ms).unwrap()["swap_id"].as_str().unwrap().to_string();
-            let first = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, tip.timestamp_ms, &node, Proving::Background).unwrap();
+            let first = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, None, tip.timestamp_ms, &node, Proving::Background).unwrap();
             assert!(first["job"].is_string(), "{first}");
             id
             // The provider stops here: its job, mid-proof, is gone with it.
         };
         let wallets = Wallets::new(Some(dir.clone()));
-        let again = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, tip.timestamp_ms, &node, Proving::Wait).unwrap();
+        let again = wallets.htlc_lock(NET, NETWORK, "1", "0.05", &claim_lock, refund_ms, Some(&id), None, None, tip.timestamp_ms, &node, Proving::Wait).unwrap();
         assert_ne!(again["existing"], true, "a lock never sent is made again: {again}");
         let book = wallets.book(NET).unwrap();
         assert_eq!(book.locks.iter().filter(|l| l.id == id).count(), 1, "one lock, the same one");

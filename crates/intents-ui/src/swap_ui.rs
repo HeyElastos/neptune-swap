@@ -639,7 +639,8 @@ async fn step(
         Step::Quoted => {
             evm_leg::require_test_chain(namespace(swap)?, token).await?;
             let account = account_for(state, swap)?;
-            let key = provider("htlc_claim_lock", network, json!({}), token).await?;
+            // A user who receives NPT gets claim-to terms with its key (docs/watchtower.md).
+            let key = provider("htlc_claim_lock", network, json!({ "claim_to": !swap.gives_npt }), token).await?;
             let claim_lock = key["claim_lock"].as_str().ok_or("no swap key")?.to_string();
             let index = key["index"].as_u64().ok_or("no swap key index")?;
             let prepared = if swap.gives_npt { Some(provider("htlc_prepare", network, json!({}), token).await?) } else { None };
@@ -650,7 +651,7 @@ async fn step(
             if !swap.gives_npt {
                 swap.height_at_accept = provider("status", network, json!({}), token).await.ok().and_then(|s| s["height"].as_u64());
             }
-            let sealed = swap.accept(&claim_lock, index, key["note_key"].as_str(), prepared_ref, &account.address, now)?;
+            let sealed = swap.accept(&claim_lock, index, key["note_key"].as_str(), Some(&key["claim_to"]), prepared_ref, &account.address, now)?;
             // Kept, with the message to send again, before the accept leaves: it commits.
             swap.sent(&sealed, now);
             save(token, network, swap).await?;

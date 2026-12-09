@@ -438,8 +438,12 @@ impl LightWallet {
     /// never paid, the wallet claiming itself), and sender randomness that follows from it.
     /// The lock's note keeps the key index.
     pub fn claim_to_terms(&mut self) -> Result<ClaimToTerms> {
-        let key_index = crate::CLAIM_TO_KEY_BASE + self.state.claim_to_next;
-        self.state.claim_to_next += 1;
+        let key_index = loop {
+            let index = crate::CLAIM_TO_KEY_BASE + u64::from(rand::random::<u32>());
+            if self.state.claim_to_keys.insert(index) {
+                break index;
+            }
+        };
         self.derive_claim_to_keys();
         let key = self.entropy.nth_spending_key(crate::SCANNED_KEY_TYPES[0], key_index);
         let address: neptune_wallet::address::ReceivingAddress = key.to_address();
@@ -456,8 +460,8 @@ impl LightWallet {
     /// Scans the claim-to key a lock's note names (`ClaimToTerms::key_index`), as after a
     /// restore from the phrase: the wallet cannot tell from the chain which it handed out.
     pub fn claim_to_key_seen(&mut self, key_index: u64) -> Result<()> {
-        ensure!(key_index >= crate::CLAIM_TO_KEY_BASE, "not a claim-to key");
-        self.state.claim_to_next = self.state.claim_to_next.max(key_index - crate::CLAIM_TO_KEY_BASE + 1);
+        ensure!(key_index.checked_sub(crate::CLAIM_TO_KEY_BASE).is_some_and(|i| i <= u64::from(u32::MAX)), "not a claim-to key");
+        self.state.claim_to_keys.insert(key_index);
         self.derive_claim_to_keys();
         Ok(())
     }

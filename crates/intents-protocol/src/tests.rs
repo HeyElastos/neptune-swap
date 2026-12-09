@@ -84,6 +84,7 @@ fn accept_for(intent: &Intent, quote: &Quote) -> Accept {
         claim_key: claim,
         refund_key: refund,
         note_key: intent.want.is_npt().then(|| "6f".repeat(32)),
+        claim_to: intent.want.is_npt().then(|| serde_json::json!({ "key_index": 1u64 << 40 })),
     }
 }
 
@@ -368,6 +369,13 @@ fn the_note_key_comes_from_the_npt_receiver_alone_and_old_records_still_read() {
         assert!(decoded(&intent, 1).digest == bad_quote.intent && bad_quote.answers(&decoded(&intent, 1)).is_err());
         let bad_accept = Accept { note_key: flipped(&accept.note_key), ..accept.clone() };
         assert!(check(&intent, &quote, &bad_accept, 1, NOW).is_err());
+        // The claim-to terms likewise: the NPT receiver's alone, and always an object.
+        let claim_to = if accept.claim_to.is_some() { None } else { Some(serde_json::json!({})) };
+        assert!(check(&intent, &quote, &Accept { claim_to, ..accept.clone() }, 1, NOW).is_err());
+        if accept.claim_to.is_some() {
+            let not_object = Accept { claim_to: Some(serde_json::json!("terms")), ..accept.clone() };
+            assert!(not_object.validate(NOW).is_err());
+        }
     }
     // A record stored before note keys existed still reads.
     let stored = serde_json::json!({ "v": 2, "quote": "00".repeat(32), "claim_key": "aa", "refund_key": "bb" });

@@ -171,6 +171,9 @@ impl Wallets {
             // not know as used is handed out again.
             wallet.move_counters_past_coins();
         }
+        for key_index in self.claim_to_keys(network_id) {
+            wallet.claim_to_key_seen(key_index)?;
+        }
         Ok(Some(wallet))
     }
 
@@ -1137,8 +1140,8 @@ mod tests {
         let wallets = Wallets::new(Some(root.clone()));
         let node = FixtureNode::new();
         wallets.create("neptune-main", Network::Main, &node).unwrap();
-        let first = wallets.htlc_claim_lock("neptune-main", Network::Main, false).unwrap();
-        let second = wallets.htlc_claim_lock("neptune-main", Network::Main, false).unwrap();
+        let first = wallets.htlc_claim_lock("neptune-main", Network::Main, false, false).unwrap();
+        let second = wallets.htlc_claim_lock("neptune-main", Network::Main, false, false).unwrap();
         assert_eq!((first["index"].as_u64(), second["index"].as_u64()), (Some(0), Some(1)));
         assert_ne!(first["claim_lock"], second["claim_lock"]);
         let mode = fs::metadata(root.join("neptune-main/swaps.json")).unwrap().permissions().mode();
@@ -1152,11 +1155,11 @@ mod tests {
         let wallets = Wallets::new(Some(root.clone()));
         let node = FixtureNode::new();
         wallets.create("neptune-main", Network::Main, &node).unwrap();
-        let lock = wallets.htlc_claim_lock("neptune-main", Network::Main, false).unwrap();
+        let lock = wallets.htlc_claim_lock("neptune-main", Network::Main, false, false).unwrap();
         let claim_lock = lock["claim_lock"].as_str().unwrap();
-        let past = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", claim_lock, 1_000, None, None, 2_000, &node, Proving::Wait);
+        let past = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", claim_lock, 1_000, None, None, None, 2_000, &node, Proving::Wait);
         assert!(past.unwrap_err().to_string().contains("future"));
-        let bad = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", "not a digest", 3_000, None, None, 2_000, &node, Proving::Wait);
+        let bad = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", "not a digest", 3_000, None, None, None, 2_000, &node, Proving::Wait);
         assert!(bad.unwrap_err().to_string().contains("claim lock"));
         assert!(wallets.htlc_secret("neptune-main", "nope").is_err());
         let prepared = wallets.htlc_prepare("neptune-main", Network::Main, 2_000).unwrap();
@@ -1167,7 +1170,7 @@ mod tests {
         let book: serde_json::Value = serde_json::from_slice(&fs::read(root.join("neptune-main/swaps.json")).unwrap()).unwrap();
         let kept: Vec<&serde_json::Value> = book["prepared"].as_array().unwrap().iter().map(|p| &p["id"]).collect();
         assert_eq!(kept, [&later["swap_id"]]);
-        let unknown = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", claim_lock, 3_000, Some("nope"), None, 2_000, &node, Proving::Background);
+        let unknown = wallets.htlc_lock("neptune-main", Network::Main, "1", "0.05", claim_lock, 3_000, Some("nope"), None, None, 2_000, &node, Proving::Background);
         assert!(unknown.unwrap_err().to_string().contains("no such prepared swap"));
         assert!(wallets.htlc_status("neptune-main", None, None, 0, &node).is_err());
         let status = wallets.htlc_status("neptune-main", later["swap_id"].as_str(), None, 0, &node).unwrap();

@@ -93,6 +93,9 @@ enum Request {
         /// One note key for all swaps (a solver), not the key of this index.
         #[serde(default)]
         one_key: bool,
+        /// Claim-to terms with the key, for a user who receives NPT (docs/watchtower.md).
+        #[serde(default)]
+        claim_to: bool,
     },
     /// Makes a lock of this wallet's that never showed up impossible (see `Wallets::htlc_cancel`).
     HtlcCancel {
@@ -125,6 +128,10 @@ enum Request {
         note_key: Option<String>,
         #[serde(default)]
         note_index: Option<u64>,
+        /// The receiver's claim-to terms (its accept's `claim_to`): the lock carries their
+        /// variants and the note the terms.
+        #[serde(default)]
+        claim_to: Option<light_core::swap::ClaimToTerms>,
         /// Prove on a background thread and answer with a `job` at once.
         #[serde(default)]
         background: bool,
@@ -404,7 +411,7 @@ impl Provider {
             Request::WalletSend { network, to, amount, fee } => self.wallet(&network, |w, n| {
                 w.wallets.send(&n.id, n.chain, &to, &amount, &fee, now_ms(), &HttpNode(n.rpc.clone()))
             }),
-            Request::HtlcClaimLock { network, one_key } => self.swap_start(&network, |w, n| w.wallets.htlc_claim_lock(&n.id, n.chain, one_key)),
+            Request::HtlcClaimLock { network, one_key, claim_to } => self.swap_start(&network, |w, n| w.wallets.htlc_claim_lock(&n.id, n.chain, one_key, claim_to)),
             // Like a refund: it only takes back what this wallet locked.
             Request::HtlcCancel { network, swap_id, fee, background } => self.wallet(&network, |w, n| {
                 w.wallets.htlc_cancel(&n.id, n.chain, &swap_id, &fee, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
@@ -414,9 +421,9 @@ impl Provider {
                 self.wallet(&network, |w, n| w.wallets.htlc_restore(&n.id, n.chain, search_keys, &HttpNode(n.rpc.clone())))
             }
             Request::HtlcPrepare { network } => self.swap_start(&network, |w, n| w.wallets.htlc_prepare(&n.id, n.chain, now_ms())),
-            Request::HtlcLock { network, amount, fee, claim_lock, refund_after_ms, swap_id, note_key, note_index, background } => self.swap_start(&network, |w, n| {
+            Request::HtlcLock { network, amount, fee, claim_lock, refund_after_ms, swap_id, note_key, note_index, claim_to, background } => self.swap_start(&network, |w, n| {
                 let note_key = note_key.as_deref().map(|k| (k, note_index));
-                w.wallets.htlc_lock(&n.id, n.chain, &amount, &fee, &claim_lock, refund_after_ms, swap_id.as_deref(), note_key, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
+                w.wallets.htlc_lock(&n.id, n.chain, &amount, &fee, &claim_lock, refund_after_ms, swap_id.as_deref(), note_key, claim_to, now_ms(), &HttpNode(n.rpc.clone()), proving(background))
             }),
             Request::HtlcCheck { network, note, from_height, hash_lock, claim_index, amount_nau, least_refund_after_ms, min_depth } => {
                 self.swap_start(&network, |w, n| {

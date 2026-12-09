@@ -136,7 +136,21 @@ Home's own lock watch, sealed to the watcher's `did:key` over the carrier.
    its coin (4.7 of 5 at the 0.3 step) with the address window unmoved, and keeps it on
    resume. A wallet restored from its phrase alone sees the coin only once the lock's note
    names the key (`claim_to_key_seen`), so the journal must keep the note.
-3. The protocol: the accept names the user's records (the lock program fixes them), version 5.
+3. **Built:** the protocol, version 5. A user who receives NPT asks its provider for claim-to
+   terms with its claim key (`htlc_claim_lock` with `claim_to`): a random claim-to key index
+   (so the solver learns nothing of the user's other swaps), kept in the swap file before
+   the accept leaves. The accept carries the terms (`claim_to`, present exactly when the
+   user receives NPT); the solver locks with their variants (`htlc_lock` with `claim_to`) and
+   the note carries the terms, sealed to the user on chain like the rest of the note. The
+   user's provider takes the solver's lock only with exactly the terms it gave for that key
+   (none, if none): a variant of the solver's choosing would let it, once the secret is out
+   on Base, claim the NPT to itself. The terms are about 3.8 KB (the Generation address
+   3.5 KB): within a sealed message, and small beside a Neptune proof. The swap file's
+   claim-to keys are scanned whenever the wallet loads; a restore that finds a lock whose key
+   the wallet did not scan scans again, out of order, the blocks from that lock to the
+   wallet's sync point. Tested in the provider: the lock with the user's terms is taken, one
+   with none and one with another wallet's are refused; a keyless claim to the user pays a
+   coin the wallet finds, and the same seed in a new folder finds it after a restore.
 4. The watcher provider and its registration; offline tests in the end-to-end test (the page
    and the Home both stopped).
 5. **refund to** and the Base-side rows.

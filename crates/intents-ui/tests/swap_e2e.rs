@@ -179,11 +179,11 @@ fn quote_and_accept(w: &World, intent: Intent, offer: &Offer, user_account: &Add
     let deliver = matches(offer, &got.body).context("the intent takes the offer")?;
     let (mut deal, quote) = Deal::quote(got, deliver, Amount::new(PREMIUM), &w.solver_key, Net::Test, &w.chains())?;
     swap.on_quote(&w.to_user(&swap, &quote)?, now()).map_err(anyhow::Error::msg)?;
-    let key = w.user_npt.call("htlc_claim_lock", json!({}))?;
+    let key = w.user_npt.call("htlc_claim_lock", json!({ "claim_to": !swap.gives_npt }))?;
     let prepared = if swap.gives_npt { Some(w.user_npt.call("htlc_prepare", json!({}))?) } else { None };
     let prepared_ref = prepared.as_ref().map(|p| (p["hash_lock"].as_str().unwrap(), p["swap_id"].as_str().unwrap()));
     let sealed = swap
-        .accept(key["claim_lock"].as_str().unwrap(), key["index"].as_u64().unwrap(), key["note_key"].as_str(), prepared_ref, user_account, now())
+        .accept(key["claim_lock"].as_str().unwrap(), key["index"].as_u64().unwrap(), key["note_key"].as_str(), Some(&key["claim_to"]), prepared_ref, user_account, now())
         .map_err(anyhow::Error::msg)?;
     let accept: intents_protocol::Decoded<Accept> = decode(&w.to_solver(&sealed)?, now(), Net::Test)?;
     let notice = deal.on_accept(accept, &w.solver_key, Net::Test, &w.chains())?;
