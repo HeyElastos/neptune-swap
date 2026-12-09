@@ -15,7 +15,7 @@ fn digest(n: u64) -> Digest {
 }
 
 fn htlc() -> Htlc {
-    Htlc { hash_lock: [7; 32], refund_after: 1_800_000_000_000, claim_lock: spending_lock(digest(1)), refund_lock: spending_lock(digest(2)) }
+    Htlc { hash_lock: [7; 32], refund_after: 1_800_000_000_000, claim_lock: spending_lock(digest(1)), refund_lock: spending_lock(digest(2)), claim_to: vec![] }
 }
 
 fn amount() -> NativeCurrencyAmount {

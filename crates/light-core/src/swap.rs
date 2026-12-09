@@ -53,6 +53,14 @@ pub struct HtlcNote {
     pub receiver_preimage: Digest,
 }
 
+/// A claim-to variant of a lock (docs/watchtower.md): the claim's outputs are exactly the
+/// claimer's one coin `record`, and its fee is `fee`. Its kernel leaves, as neptune-core hashes
+/// them (`MastHash::merkle_tree`: each leaf is `hash_varlen` of the field's encoding).
+pub fn claim_to_variant(record: AdditionRecord, fee: neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount) -> htlc::ClaimTo {
+    use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
+    htlc::ClaimTo { outputs_leaf: Tip5::hash_varlen(&vec![record].encode()), fee_leaf: Tip5::hash_varlen(&fee.encode()) }
+}
+
 impl HtlcNote {
     pub fn htlc(&self) -> Result<Htlc> {
         let hash_lock: [u8; 32] = hex_bytes(&self.hash_lock)?.try_into().map_err(|_| anyhow::anyhow!("a hash lock is 32 bytes"))?;
@@ -61,6 +69,7 @@ impl HtlcNote {
             refund_after: self.refund_after_ms,
             claim_lock: Digest::try_from_hex(&self.claim_lock).context("claim lock")?,
             refund_lock: Digest::try_from_hex(&self.refund_lock).context("refund lock")?,
+            claim_to: vec![],
         })
     }
 
@@ -256,7 +265,7 @@ impl LightWallet {
         again: Option<&HtlcNote>,
         records: impl FnOnce(&HtlcNote) -> Result<Vec<Announcement>>,
     ) -> Result<(TransactionDetails, HtlcNote)> {
-        let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index) };
+        let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index), claim_to: vec![] };
         let utxo = Utxo::new_native_currency(htlc.program().hash(), plan.amount);
         // A lock made again is the very same coin: whichever of the two transactions lands,
         // the note both sides hold finds it.

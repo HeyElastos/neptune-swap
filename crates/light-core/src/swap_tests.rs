@@ -177,3 +177,57 @@ fn lock_records_ride_in_announcements_and_their_keys_come_from_the_seed() {
         assert!(keys[i + 1..].iter().all(|y| y != x), "key {i} repeats");
     }
 }
+
+/// The claim-to path against a real Neptune kernel: the lock script, given the leaves
+/// `claim_to_variant` works out, accepts a kernel whose outputs are exactly the claimer's record
+/// and whose fee is the variant's, and refuses one with another fee, an extra output, or two
+/// such records (two locks bundled for their fees).
+#[test]
+fn a_claim_to_holds_against_a_real_kernel() {
+    use htlc::{public_input, Spend};
+    use neptune_consensus::transaction::transaction_kernel::{TransactionKernelField, TransactionKernelProxy};
+    use neptune_primitives::mast_hash::MastHash;
+    use neptune_primitives::timestamp::Timestamp;
+    use tasm_lib::triton_vm::prelude::{bfe, BFieldElement, VM};
+
+    let record = AdditionRecord::new(Tip5::hash_varlen(&[bfe!(42)]));
+    let other = AdditionRecord::new(Tip5::hash_varlen(&[bfe!(43)]));
+    let fees = [NativeCurrencyAmount::coins_from_str("0.2").unwrap(), NativeCurrencyAmount::coins_from_str("0.5").unwrap()];
+    let preimage = [9u8; 32];
+    let htlc = htlc::Htlc {
+        hash_lock: crate::swap::hash_lock(&preimage),
+        refund_after: 1_800_000_000_000,
+        claim_lock: Tip5::hash_varlen(&[bfe!(1)]),
+        refund_lock: Tip5::hash_varlen(&[bfe!(2)]),
+        claim_to: fees.iter().map(|f| crate::swap::claim_to_variant(record, *f)).collect(),
+    };
+    let kernel = |outputs: Vec<AdditionRecord>, fee: NativeCurrencyAmount| {
+        TransactionKernelProxy {
+            inputs: vec![],
+            outputs,
+            announcements: vec![],
+            fee,
+            coinbase: None,
+            timestamp: Timestamp::millis(1_700_000_000_000),
+            mutator_set_hash: Default::default(),
+            merge_bit: false,
+        }
+        .into_kernel()
+    };
+    let runs = |k: &neptune_consensus::transaction::transaction_kernel::TransactionKernel, variant: usize| {
+        let spend = Spend::ClaimTo {
+            preimage,
+            variant,
+            outputs_path: k.mast_path(TransactionKernelField::Outputs),
+            fee_path: k.mast_path(TransactionKernelField::Fee),
+        };
+        VM::run(htlc.program(), public_input(k.mast_hash()), htlc.witness(&spend)).is_ok()
+    };
+    assert!(runs(&kernel(vec![record], fees[0]), 0), "the claimer's record, the variant's fee");
+    assert!(runs(&kernel(vec![record], fees[1]), 1));
+    assert!(!runs(&kernel(vec![record], fees[1]), 0), "another fee than the variant's");
+    assert!(!runs(&kernel(vec![record], NativeCurrencyAmount::coins_from_str("0.1").unwrap()), 0), "a lower fee");
+    assert!(!runs(&kernel(vec![record, other], fees[0]), 0), "an extra output beside the record");
+    assert!(!runs(&kernel(vec![record, record], fees[0]), 0), "two locks' records bundled");
+    assert!(!runs(&kernel(vec![other], fees[0]), 0), "someone else's record");
+}

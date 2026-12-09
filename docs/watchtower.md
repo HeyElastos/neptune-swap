@@ -52,8 +52,10 @@ What follows:
   user's wallet rebuilds the program's hash with the Ri and Fi it worked out itself
   (`HtlcNote::check`) before locking anything, so a lock whose claim-to pays someone else is
   refused. A test substitutes a record.
-- **Cost in the script:** hashing a one-element outputs list to leaf 1 and the fee to leaf 3,
-  two Merkle checks and k comparisons. Not measured yet; it adds to every claim's proof.
+- **Cost in the script:** two Merkle checks against constant leaves (the hash of `[Ri]` and of
+  Fi are worked out by the wallet, so the script hashes no list) and the SHA-256 of `p`. Measured
+  (`crates/htlc`, `the_cost_of_each_path`): 11,332 cycles against a plain claim's 11,267, the
+  same padded trace height (65,536), so a claim to proves at a plain claim's cost.
 - The existing claim path (the user's key) stays: the page and the user's own provider watch
   claim as today, and the watcher is only the fallback.
 
@@ -103,8 +105,12 @@ Home's own lock watch, sealed to the watcher's `did:key` over the carrier.
 
 ## Order of work
 
-1. The **claim to** path in `crates/htlc` with its tests (wrong record, wrong fee, a second
-   output, two locks in one transaction, a valid claim to), and a cost measurement.
+1. **Built:** the **claim to** path in `crates/htlc` (selector 2 + variant, at most four
+   variants; a lock with none is the program it always was, pinned by its hash), tested on a
+   stand-in kernel and against a real Neptune kernel in light-core (`claim_to_variant`: the
+   claimer's record with the variant's fee is taken; another fee, a lower fee, an extra
+   output, two records bundled and someone else's record are refused), and proven and verified
+   as consensus checks lock scripts.
 2. The wallet: work out R1…Rk and their sealed announcements at accept, check them in the lock
    program, spend the user's coin.
 3. The protocol: the accept names the user's records (the lock program fixes them), version 5.
