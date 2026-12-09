@@ -4,17 +4,19 @@ Every advisory that applies to the lockfile is either fixed by an update or list
 the reason it stays. The list is the 13 entries the security review of 2026-12-02 found
 applying to the lockfile; the crates pulling each in were read from `cargo tree`.
 
-## Fixed by a compatible update (not yet run)
+## Fixed by a compatible update
 
-`cargo update -p ctutils -p rustix@1.1.5 -p url` moves these to patched versions. It downloads
-the new versions from crates.io and waits for the owner's go-ahead; until it is run,
-`Cargo.lock` still holds the versions below:
+`cargo update -p ctutils -p rustix@1.1.5 -p url` (run 2026-12-09; it also moved
+`form_urlencoded` 1.2.2 → 1.2.3 with `url`). The workspace's tests and the app's build pass on it.
 
-| Advisory | Crate | Kind | Patched | Pulled in by |
-|---|---|---|---|---|
-| RUSTSEC-2026-0385 | ctutils 0.4.3 | non-constant-time masks | 0.4.4 | hkdf → libp2p-identity → multiaddr → neptune-rpc-api |
-| RUSTSEC-2026-0486 | rustix 1.1.5 | unsound xattr call | 1.1.6 | file system helpers |
-| RUSTSEC-2026-0592 | url 2.5.8 | stack overflow in `Url::origin()` on nested `blob:` URLs | 2.5.9 | Slint's compiler (build time), multiaddr |
+| Advisory | Crate | Kind | Patched | Now | Pulled in by |
+|---|---|---|---|---|---|
+| RUSTSEC-2026-0385 | ctutils 0.4.3 | non-constant-time masks | 0.4.4 | 0.4.9 | hkdf → libp2p-identity → multiaddr → neptune-rpc-api |
+| RUSTSEC-2026-0486 | rustix 1.1.5 | unsound xattr call | 1.1.6 | 1.1.6 | file system helpers |
+| RUSTSEC-2026-0592 | url 2.5.8 | stack overflow in `Url::origin()` on nested `blob:` URLs | 2.5.9 | 2.5.9 | Slint's compiler (build time), multiaddr |
+
+The lockfile also holds rustix 0.38.44, which the review's list did not name as affected; a
+`cargo audit` run confirms or names it.
 
 ## Kept, with the reason
 
