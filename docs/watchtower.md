@@ -85,6 +85,20 @@ the reveal margin (`docs/swap-safety.md` section 6).
 The app registers each swap with the watcher at the same moment it registers it with the
 Home's own lock watch, sealed to the watcher's `did:key` over the carrier.
 
+## Known limits of the path (from its review)
+
+- Anyone who knows `p` picks the variant, so the claimer can lose up to the highest fee step
+  (0.5 NPT) to fees, never more: the outputs and fee are pinned, and the balance rule stops
+  extra inputs and coinbase.
+- `HtlcNote::htlc()` rebuilds a lock with no variants: until the note carries them (step 2),
+  a lock with variants cannot be rebuilt from its note.
+- Neptune's `can_unlock` runs a lock script against a random kernel hash, so it answers no
+  for claim to, as it already does for the refund: wallet code must not ask it.
+- Neptune's Rust reference check for chained transactions runs lock scripts on a hash of the
+  whole witness, not the kernel (`link_primitive_witness.rs`); consensus itself (the forge)
+  uses the inner kernel. Any path that reads the kernel (the refund already does) meets this
+  upstream, in whether such a transaction is accepted, not in what the lock allows.
+
 ## What stays open
 
 - **The lock freeze (NS-a908f0-25).** Any spend needs the lock's filter indices, and those are
