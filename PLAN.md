@@ -79,6 +79,33 @@ short; later, bonds.
 script, the EVM precompile and Solana all have SHA-256, so one hashlock works against
 all of them.
 
+## Resume here (2026-12-09): watchtower
+
+All 62 review findings are fixed or written down, except 25 (needs Neptune,
+docs/lock-freeze.md). 16 is closed: the lockfile is updated (docs/supply-chain.md).
+
+A keyless watchtower is under way (docs/watchtower.md, "Order of work"). It changes neither
+NPT consensus nor neptune-core:
+1. Built: the claim-to path in `crates/htlc`. A claim may pay a fixed output to the claimer,
+   so whoever knows the secret can claim for the user without any key.
+2. Built: the wallet. Claim-to keys sit at random indices from `CLAIM_TO_KEY_BASE`, so a
+   counterparty learns nothing of the swap count; they are kept apart from the address
+   window, and the wallet finds a coin paid to them.
+3. Built: protocol v5. The NPT receiver's accept carries its claim-to terms, the solver
+   locks with them, and the user's provider refuses a lock with other terms. A restore
+   scans the blocks again from a lock whose claim-to key the wallet had not scanned.
+
+Next:
+- Step 4: the watcher provider and its registration, with an offline test (page and Home
+  both stopped).
+- Step 5: refund-to and the Base rows.
+- Step 6: an external audit.
+- Rerun the end-to-end swap on the local chains since v5 (the regtest wallets need funds
+  first). Then do a live swap in the dev Home in both directions; it needs the user's
+  passkey.
+
+Main-net swaps stay off until the external audit.
+
 ## Resume here (2026-12-03): security review fixes
 
 The review of commit `a908f00` (62 findings, NS-a908f0-NN) is fixed in the code, except
