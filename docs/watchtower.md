@@ -1,0 +1,114 @@
+# A keyless watchtower for swaps (design, not built)
+
+The review's NS-a908f0-09, last part: a user whose machine is asleep when the other side
+reveals the secret must still get its side. The provider's lock watch (`htlc_watch`) covers a
+closed page while the Home runs. This design covers a Home that is not running, with a watcher
+elsewhere that **holds no key and can only ever pay the user**.
+
+## What the code allows (read from it, not assumed)
+
+- A Neptune lock script takes the transaction kernel's MAST hash as public input and may
+  authenticate any kernel leaf with a Merkle path. Our HTLC already does this for the
+  timestamp (`crates/htlc`, leaf 5).
+- The kernel's leaves are inputs, outputs, announcements, fee, coinbase, timestamp, mutator
+  set hash and merge bit (`TransactionKernelField`); outputs are leaf 1 (the encoded list of
+  addition records) and the fee leaf 3.
+- An output's addition record is `commit(hash(utxo), sender_randomness, receiver_digest)`
+  (`neptune_mutator_set::commit`). Who knows the three inputs knows the record before it
+  exists; only the holder of `receiver_preimage` can later spend it.
+- On Base, `claim` and `refund` may be submitted by anyone and pay only the lock's receiver or
+  sender (the contract, `docs/swap-safety.md` section 7).
+- A lock script is proven against the kernel of the transaction it is built in, and composers
+  never run it again: an update keeps that kernel's outputs and fee, a merge takes the union
+  of outputs and adds the fees, and an output can be cut only by spending it (neptune-consensus
+  `proof_collection.rs`, `update_branch.rs`, `merge_branch.rs`). What the script checked in its
+  own kernel stays true.
+
+## The one new piece: a "pay the user" claim path
+
+The NPT lock gets a third spending path beside claim and refund:
+
+> **claim to:** a 32-byte `p` with SHA-256(p) = H, and the transaction's outputs are **exactly**
+> one of the program's records `[Ri]` (nothing else), and its fee is the matching Fi.
+
+Each Ri is the user's own coin of the lock's amount less a fee Fi
+(`commit(hash(utxo(A − Fi, user's lock)), sr, user's receiver_digest)`), worked out by the
+user's wallet when it accepts and fixed in the lock program like H and T. A few fee steps
+(0.2, 0.3, 0.5 NPT, as `npt_claim_fee` rises) let a late claim outbid others.
+
+What follows:
+
+- **No key, no theft.** Whoever knows `p` and the lock's opening can build the spend, but its
+  outputs are only Ri and its fee only Fi, so the whole amount goes to the user. "Exactly
+  `[Ri]`" matters: with "contains Ri", two such locks in one transaction (fees are per
+  kernel, so `(A1 − F) + (A2 − F)` out and `F` paid) would leave one fee for the builder's own
+  output. With exactly one output, no second lock fits, and the only other inputs possible are
+  worth nothing. The fee is pinned above zero, so it cannot be negative either.
+- **The user's coin is found as any payment is.** The user's wallet works out, at accept, an
+  announcement for each Ri, sealed to its own key, and hands it to the watcher, which attaches
+  it to the claim (the script need not require it): the wallet's ordinary scan then takes the
+  coin. A watcher cannot freeze Ri: its filter indices need the user's `receiver_preimage`.
+- **The user checks its own records in the lock.** The trader writes the lock program; the
+  user's wallet rebuilds the program's hash with the Ri and Fi it worked out itself
+  (`HtlcNote::check`) before locking anything, so a lock whose claim-to pays someone else is
+  refused. A test substitutes a record.
+- **Cost in the script:** hashing a one-element outputs list to leaf 1 and the fee to leaf 3,
+  two Merkle checks and k comparisons. Not measured yet; it adds to every claim's proof.
+- The existing claim path (the user's key) stays: the page and the user's own provider watch
+  claim as today, and the watcher is only the fallback.
+
+## The watcher
+
+An elastOS provider like `htlc_watch`, on a node that is always on: the user's own second
+device running elastOS, or an operator. It holds, per swap: the lock's note (its opening), H,
+the Base lock id and the search start, and for each Ri its UTXO, sender randomness, receiver
+digest and sealed announcement (to build the output and its proofs). No seed, no spending key,
+never the user's secret. It needs a real prover (`neptune-prover`), as any claim does. Per
+direction:
+
+| The user… | Offline risk | What the watcher does | Needs |
+|---|---|---|---|
+| gets NPT (gives ETH/USDC) | the trader reveals late, the user's NPT claim window passes | reads the secret from the trader's Base claim, submits **claim to** | the new path |
+| gets NPT | the trader never claims; the user's Base lock waits for its refund | submits the contract's `refund` (pays the user) from its refund time | a little ETH for gas |
+| gives NPT (gets ETH/USDC) | the user's Base claim, once sent, does not land | reads the secret from that claim once it is public (the claim's hash, registered by the app), and sends the contract's `claim` again with more gas until it lands or the lock's refund time comes | nothing secret: only what is public |
+| gives NPT | the swap fails; the user's NPT waits for its refund | submits **refund to**: the same construction for the refund path (from T, outputs exactly the user's refund record) | a second new path |
+
+The watcher never gets the user's secret before the user has made it public. A secret handed
+over earlier would let a watcher that leaks it, or sides with the trader, have the trader claim
+the NPT and never lock on Base. Without it, the user who gives NPT and stays offline loses
+nothing: the secret stays private and the NPT comes back at T (row 4). Once the user's claim
+has made the secret public, its claim is pushed until the lock's refund time, not only within
+the reveal margin (`docs/swap-safety.md` section 6).
+
+The app registers each swap with the watcher at the same moment it registers it with the
+Home's own lock watch, sealed to the watcher's `did:key` over the carrier.
+
+## What stays open
+
+- **The lock freeze (NS-a908f0-25).** Any spend needs the lock's filter indices, and those are
+  what a freeze needs: no watcher can claim without them. A watcher that also composes blocks
+  could freeze the lock; it gains nothing, the user loses. A second watcher helps uptime, not
+  this. What does help: hand the watcher the opening only once the lock is past the window in
+  which freezing coins can still be placed (about 2,048 AOCL leaves after the lock), so the
+  indices can no longer be aimed at. Whether that fits inside a swap's timeouts depends on how
+  fast the chain fills; to be measured.
+- **Who runs it.** elastOS settles where the watcher runs, not who keeps it up. An operator
+  publishes its uptime, how fast it reacts and what happens if it misses one; the app refuses
+  a swap whose claim window is shorter than the watcher's published reaction time plus the
+  reorganisation margin, and says plainly when there is no watcher.
+- **Paying the watcher.** Not part of the lock: a watcher could take a bounty output fixed in
+  the same way, but that needs its address at accept time. Left to the operator model.
+- **The host hooks.** The watcher needs the provider tick loop the lock watch already uses, a
+  Base read and the carrier; nothing new in the runtime as far as read, to be confirmed.
+
+## Order of work
+
+1. The **claim to** path in `crates/htlc` with its tests (wrong record, wrong fee, a second
+   output, two locks in one transaction, a valid claim to), and a cost measurement.
+2. The wallet: work out R1…Rk and their sealed announcements at accept, check them in the lock
+   program, spend the user's coin.
+3. The protocol: the accept names the user's records (the lock program fixes them), version 5.
+4. The watcher provider and its registration; offline tests in the end-to-end test (the page
+   and the Home both stopped).
+5. **refund to** and the Base-side rows.
+6. All of it into the external audit before main net.
