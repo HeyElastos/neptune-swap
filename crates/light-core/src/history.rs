@@ -147,7 +147,7 @@ impl LightWallet {
             .state
             .coins
             .iter()
-            .filter(|c| c.key_type == kind.key_type() as u8)
+            .filter(|c| c.key_type == kind.key_type() as u8 && c.key_index < crate::CLAIM_TO_KEY_BASE)
             .map(|c| c.key_index + 1)
             .max()
             .unwrap_or(0);

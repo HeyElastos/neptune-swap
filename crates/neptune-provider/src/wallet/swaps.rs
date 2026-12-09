@@ -341,7 +341,7 @@ impl Wallets {
         let records = |note: &HtlcNote| lock_records(&record_key, &hex(&secret), note, refund_index, note_key);
         let again = earlier.as_ref().map(|l| &l.note);
         let (details, note) =
-            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms, again, records)?;
+            wallet.build_htlc_lock(&plan, hash_lock, refund_after_ms, claim_lock, refund_index, basis, now_ms, again, again.and_then(|n| n.claim_to.clone()), records)?;
         // Searched for from a little below the tip: a block replaced after sending may put
         // the lock lower.
         let from_height = earlier.as_ref().map_or(tip.saturating_sub(intents_protocol::NPT_SEARCH_BACK), |l| l.sent_at_height);
@@ -910,6 +910,8 @@ mod tests {
             utxo: Utxo::new_native_currency(Default::default(), NativeCurrencyAmount::coins(5)),
             sender_randomness: rand::random(),
             receiver_preimage: rand::random(),
+
+            claim_to: None,
         };
         note.utxo = Utxo::new_native_currency(note.htlc().unwrap().program().hash(), NativeCurrencyAmount::coins(5));
         note

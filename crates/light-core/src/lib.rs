@@ -51,6 +51,9 @@ pub use neptune_wallet;
 /// Keys derived past the highest one that has received a coin, per key type.
 /// neptune-wallet-app uses the same look-ahead.
 pub const KEY_GAP: u64 = 25;
+/// Generation key indices from here on are claim-to keys (docs/watchtower.md): one per lock
+/// with a claim-to path, scanned by name, never part of the address window or its counters.
+pub const CLAIM_TO_KEY_BASE: u64 = 1 << 40;
 
 /// The key types a seed receives on: Generation (the default address),
 /// Symmetric (change) and EC Hybrid (short addresses).
@@ -133,6 +136,9 @@ pub struct WalletState {
     /// again, so every claim and refund pays a key of its own.
     #[serde(default)]
     pub spend_keys: std::collections::BTreeMap<String, u64>,
+    /// Claim-to keys handed out: Generation keys `CLAIM_TO_KEY_BASE` onward, this many.
+    #[serde(default)]
+    pub claim_to_next: u64,
 }
 
 /// A whole copy of the chain-derived state at one sync point, to step back to
@@ -240,7 +246,7 @@ impl LightWallet {
         let words: Vec<&str> = phrase.split_whitespace().collect();
         ensure!(words.len() == 18, "a Neptune seed phrase has 18 words, got {}", words.len());
         let entropy = WalletEntropy::from_phrase(words)?;
-        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false, verified_work: None, first_height: None, spend_keys: Default::default() };
+        let state = WalletState { network, sync: None, coins: vec![], derived: [0; 3], next_change: 0, issued: [0; 2], pending: vec![], verified: None, mutator_set: Some(MutatorSetAccumulator::default()), rescan_counters: false, verified_work: None, first_height: None, spend_keys: Default::default(), claim_to_next: 0 };
         Self::with_state(entropy, state)
     }
 
@@ -263,11 +269,13 @@ impl LightWallet {
             self.state.issued[slot] = self.state.issued[slot].max(old.issued[slot]);
         }
         self.state.pending = old.pending.clone();
+        self.state.claim_to_next = self.state.claim_to_next.max(old.claim_to_next);
         let mut wanted = self.state.derived;
         for (slot, want) in wanted.iter_mut().enumerate() {
             *want = (*want).max(old.derived[slot]);
         }
         self.derive_up_to(wanted);
+        self.derive_claim_to_keys();
     }
 
     /// The chain-derived state as it stands.
@@ -294,7 +302,7 @@ impl LightWallet {
         self.state.mutator_set = snapshot.mutator_set.clone();
         self.state.verified = snapshot.verified.clone();
         let mut wanted = self.state.derived;
-        for coin in &self.state.coins {
+        for coin in self.state.coins.iter().filter(|c| c.key_index < CLAIM_TO_KEY_BASE) {
             if let Some(slot) = SCANNED_KEY_TYPES.iter().position(|t| *t as u8 == coin.key_type) {
                 wanted[slot] = wanted[slot].max(coin.key_index + 1 + KEY_GAP);
             }
@@ -327,6 +335,10 @@ impl LightWallet {
     /// past a Symmetric key seen; an address kind's handed-out index moves
     /// past it when `addresses`.
     fn counter_seen(&mut self, key_type: u8, index: u64, addresses: bool) {
+        // A claim-to key is scanned by name: it moves no counter and no window.
+        if index >= CLAIM_TO_KEY_BASE {
+            return;
+        }
         let mut wanted = self.state.derived;
         if key_type == KeyType::Symmetric as u8 {
             if self.state.next_change <= index {
@@ -351,6 +363,7 @@ impl LightWallet {
         w.state.derived = [0; 3];
         w.keys.clear();
         w.derive_up_to(derived);
+        w.derive_claim_to_keys();
         w.reindex();
         // Never hand out again a change key that a held coin came to.
         let seen: Vec<(u8, u64)> = w.state.coins.iter().map(|c| (c.key_type, c.key_index)).collect();
@@ -378,7 +391,20 @@ impl LightWallet {
     fn with_state(entropy: WalletEntropy, state: WalletState) -> Result<Self> {
         let mut w = Self { entropy, state, keys: vec![], by_index_set: HashMap::new() };
         w.derive_up_to([KEY_GAP; 3]);
+        w.derive_claim_to_keys();
         Ok(w)
+    }
+
+    /// Derives the claim-to keys handed out (Generation, `CLAIM_TO_KEY_BASE` onward) that are
+    /// not derived yet, so the scan sees their coins.
+    pub(crate) fn derive_claim_to_keys(&mut self) {
+        for i in 0..self.state.claim_to_next {
+            let index = CLAIM_TO_KEY_BASE + i;
+            if !self.keys.iter().any(|k| k.key_type_slot == 0 && k.index == index) {
+                let key = self.entropy.nth_spending_key(SCANNED_KEY_TYPES[0], index);
+                self.keys.push(DerivedKey { key_type_slot: 0, index, key });
+            }
+        }
     }
 
     pub(crate) fn derive_up_to(&mut self, wanted: [u64; 3]) {
@@ -596,7 +622,9 @@ impl LightWallet {
                     adopted.push((SCANNED_KEY_TYPES[k.key_type_slot] as u8, k.index));
                     report.received += 1;
                     let slot = k.key_type_slot;
-                    grow[slot] = grow[slot].max(k.index + 1 + KEY_GAP);
+                    if k.index < CLAIM_TO_KEY_BASE {
+                        grow[slot] = grow[slot].max(k.index + 1 + KEY_GAP);
+                    }
                 }
             }
             if grow != self.state.derived {

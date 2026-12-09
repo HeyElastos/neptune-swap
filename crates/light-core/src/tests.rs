@@ -391,3 +391,67 @@ fn a_wallet_without_the_set_takes_it_from_the_next_block() {
     w.apply_blocks(vec![rpc(&b2)]).unwrap();
     assert_eq!(proofs_hold(&w, &b2), 1);
 }
+
+/// A claim to the claimer (docs/watchtower.md), end to end in the wallet: the claimer's terms
+/// make the lock's claim-to variants; a claim built with no key passes the witness check
+/// proving makes (lock script on the kernel, then Neptune's own rules); its only output is the claimer's coin at the variant's
+/// fee; and the claimer's wallet finds that coin from the block, under its claim-to key, with
+/// the address window untouched, and still holds it when resumed from its saved state.
+#[tokio::test]
+async fn a_claim_to_pays_the_claimers_wallet_which_finds_its_coin() {
+    use crate::swap::{build_htlc_claim_to, hex, new_secret, HtlcNote};
+    let genesis = Block::genesis(NETWORK);
+    let mut claimer = wallet_at(&genesis);
+    let terms = claimer.claim_to_terms().unwrap();
+    assert!(terms.key_index >= CLAIM_TO_KEY_BASE);
+    assert_ne!(claimer.claim_to_terms().unwrap().address, terms.address, "a fresh address per lock");
+    let giver = LightWallet::from_phrase(&crate::new_phrase().join(" "), NETWORK).unwrap();
+    let (secret, hash_lock) = new_secret();
+    let five = NativeCurrencyAmount::coins(5);
+    let mut note = HtlcNote {
+        hash_lock: hex(&hash_lock),
+        refund_after_ms: 1_900_000_000_000,
+        claim_lock: claimer.swap_lock(0).to_hex(),
+        refund_lock: giver.swap_lock(0).to_hex(),
+        amount: "5".into(),
+        utxo: Utxo::new_native_currency(Digest::default(), five),
+        sender_randomness: rand::rng().random(),
+        receiver_preimage: rand::rng().random(),
+        claim_to: Some(terms.clone()),
+    };
+    note.utxo = Utxo::new_native_currency(note.htlc().unwrap().program().hash(), five);
+    note.check().unwrap();
+    assert_eq!(note.htlc().unwrap().claim_to.len(), 4, "one variant a fee step");
+
+    // The lock in a mutator set, and the claim to built with no key.
+    let mut msa = MutatorSetAccumulator::default();
+    let membership = msa.prove(Tip5::hash(&note.utxo), note.sender_randomness, note.receiver_preimage);
+    msa.add(&note.addition_record());
+    let witness = build_htlc_claim_to(&note, secret, 1, membership.clone(), msa.clone(), NETWORK, 1_800_000_000_000).unwrap();
+    crate::send::check_witness(&witness).await.expect("the claim to holds as proving checks it");
+    let (fee, _, record) = terms.records(five).unwrap()[1].clone();
+    assert_eq!(witness.kernel.outputs, vec![record], "exactly the claimer's coin");
+    assert_eq!(witness.kernel.fee, fee);
+    // The wrong secret makes a witness Neptune refuses.
+    let wrong = build_htlc_claim_to(&note, [7; 32], 1, membership.clone(), msa.clone(), NETWORK, 1_800_000_000_000).unwrap();
+    assert!(crate::send::check_witness(&wrong).await.is_err(), "the wrong secret");
+    assert!(build_htlc_claim_to(&note, secret, 9, membership, msa, NETWORK, 1_800_000_000_000).is_err(), "no such fee step");
+
+    // The claimer's wallet finds the coin from the claim's block, under its claim-to key.
+    let b1 = block_after(&genesis, witness.kernel.outputs.clone(), vec![], witness.kernel.announcements.clone());
+    assert_eq!(claimer.apply_blocks(vec![rpc(&b1)]).unwrap().received, 1);
+    assert_eq!(claimer.balance(u64::MAX).total, "4.7");
+    assert!(claimer.state().coins.iter().any(|c| c.key_index == terms.key_index));
+    assert_eq!(claimer.state().issued[0], 0, "the address window did not move");
+    let resumed = LightWallet::resume(PHRASE, claimer.state().clone()).unwrap();
+    assert_eq!(resumed.balance(u64::MAX).total, "4.7");
+    assert_eq!(resumed.state().claim_to_next, 2);
+    // From the phrase alone the coin is not seen until the lock's note names its key.
+    let mut restored = wallet_at(&genesis);
+    restored.apply_blocks(vec![rpc(&b1)]).unwrap();
+    assert_eq!(restored.balance(u64::MAX).total, "0");
+    let mut restored = wallet_at(&genesis);
+    restored.claim_to_key_seen(terms.key_index).unwrap();
+    restored.apply_blocks(vec![rpc(&b1)]).unwrap();
+    assert_eq!(restored.balance(u64::MAX).total, "4.7");
+}

@@ -404,6 +404,8 @@ mod tests {
             ),
             sender_randomness: rand::random(),
             receiver_preimage: rand::random(),
+
+            claim_to: None,
         };
         note.utxo = light_core::neptune_consensus::transaction::utxo::Utxo::new_native_currency(
             note.htlc().unwrap().program().hash(),

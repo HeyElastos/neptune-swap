@@ -42,6 +42,8 @@ fn note(giver: &LightWallet, receiver: &LightWallet) -> HtlcNote {
         utxo: Utxo::new_native_currency(Digest::default(), NativeCurrencyAmount::coins(5)),
         sender_randomness: rand::random(),
         receiver_preimage: rand::random(),
+
+        claim_to: None,
     };
     note.utxo = Utxo::new_native_currency(note.htlc().unwrap().program().hash(), NativeCurrencyAmount::coins(5));
     note

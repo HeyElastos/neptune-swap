@@ -125,8 +125,17 @@ Home's own lock watch, sealed to the watcher's `did:key` over the carrier.
    claimer's record with the variant's fee is taken; another fee, a lower fee, an extra
    output, two records bundled and someone else's record are refused), and proven and verified
    as consensus checks lock scripts.
-2. The wallet: work out R1…Rk and their sealed announcements at accept, check them in the lock
-   program, spend the user's coin.
+2. **Built:** the wallet (light-core). `claim_to_terms` hands out a fresh Generation key of
+   its own range (index 2^40 onward, scanned by name, outside the address window and its
+   counters) and the sender randomness; `ClaimToTerms` gives the records R1…Rk (fee steps
+   0.2 to 0.5 NPT, those the amount covers) and the lock's variants; the note carries the
+   terms, so a lock made again is the same lock. `build_htlc_claim_to` builds the claim with
+   no key: the one output is the claimer's coin with its on-chain notice, its record checked
+   against the terms. Tested end to end in the wallet: the claim passes the check proving
+   makes, the wrong secret and a missing fee step are refused, the claimer's wallet finds
+   its coin (4.7 of 5 at the 0.3 step) with the address window unmoved, and keeps it on
+   resume. A wallet restored from its phrase alone sees the coin only once the lock's note
+   names the key (`claim_to_key_seen`), so the journal must keep the note.
 3. The protocol: the accept names the user's records (the lock program fixes them), version 5.
 4. The watcher provider and its registration; offline tests in the end-to-end test (the page
    and the Home both stopped).

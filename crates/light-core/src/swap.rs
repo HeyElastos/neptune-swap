@@ -28,6 +28,7 @@ use neptune_rpc_api::model::wallet::block::RpcWalletBlock;
 use neptune_rpc_api::model::wallet::mutator_set::RpcMsMembershipSnapshot;
 use neptune_consensus::block::block_kernel::BlockKernel;
 use neptune_wallet::address::SpendingKey;
+use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
 use neptune_wallet::unlocked_utxo::UnlockedUtxo;
@@ -51,6 +52,49 @@ pub struct HtlcNote {
     pub utxo: Utxo,
     pub sender_randomness: Digest,
     pub receiver_preimage: Digest,
+    /// Where a claim to the claimer pays, when the lock has a claim-to path
+    /// (docs/watchtower.md): its variants follow from these terms and the amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_to: Option<ClaimToTerms>,
+}
+
+/// The fee steps of a lock's claim-to variants, rising as a claim fee does toward the deadline
+/// (intents-protocol `npt_claim_fee`).
+pub const CLAIM_TO_FEES: [&str; 4] = ["0.2", "0.3", "0.4", "0.5"];
+
+/// Where a claim to the claimer pays: the claimer's own Generation address, fresh for the
+/// lock (`key_index`; public, enough to make the coin and its on-chain notice, not to spend
+/// it), and the sender randomness, both fixed by the claimer's wallet when it accepts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimToTerms {
+    pub key_index: u64,
+    /// The address, bech32m.
+    pub address: String,
+    pub lock_script_hash: Digest,
+    pub receiver_digest: Digest,
+    pub sender_randomness: Digest,
+}
+
+impl ClaimToTerms {
+    /// The claimer's coin for each fee step that leaves something of `amount`: the fee and
+    /// the coin's addition record.
+    pub fn records(&self, amount: NativeCurrencyAmount) -> Result<Vec<(NativeCurrencyAmount, Utxo, AdditionRecord)>> {
+        let mut out = vec![];
+        for fee in CLAIM_TO_FEES {
+            let fee = parse_amount(fee)?;
+            if amount > fee {
+                let utxo = Utxo::new_native_currency(self.lock_script_hash, amount + -fee);
+                let record = commit(Tip5::hash(&utxo), self.sender_randomness, self.receiver_digest);
+                out.push((fee, utxo, record));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The claim-to variants a lock of `amount` carries for these terms.
+    pub fn variants(&self, amount: NativeCurrencyAmount) -> Result<Vec<htlc::ClaimTo>> {
+        Ok(self.records(amount)?.into_iter().map(|(fee, _, record)| claim_to_variant(record, fee)).collect())
+    }
 }
 
 /// A claim-to variant of a lock (docs/watchtower.md): the claim's outputs are exactly the
@@ -69,7 +113,10 @@ impl HtlcNote {
             refund_after: self.refund_after_ms,
             claim_lock: Digest::try_from_hex(&self.claim_lock).context("claim lock")?,
             refund_lock: Digest::try_from_hex(&self.refund_lock).context("refund lock")?,
-            claim_to: vec![],
+            claim_to: match &self.claim_to {
+                Some(terms) => terms.variants(parse_amount(&self.amount)?)?,
+                None => vec![],
+            },
         })
     }
 
@@ -263,15 +310,20 @@ impl LightWallet {
         basis: crate::send::SpendBasis,
         now_ms: u64,
         again: Option<&HtlcNote>,
+        claim_to: Option<ClaimToTerms>,
         records: impl FnOnce(&HtlcNote) -> Result<Vec<Announcement>>,
     ) -> Result<(TransactionDetails, HtlcNote)> {
-        let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index), claim_to: vec![] };
+        let variants = match &claim_to {
+            Some(terms) => terms.variants(plan.amount)?,
+            None => vec![],
+        };
+        let htlc = Htlc { hash_lock, refund_after: refund_after_ms, claim_lock, refund_lock: self.swap_lock(refund_index), claim_to: variants };
         let utxo = Utxo::new_native_currency(htlc.program().hash(), plan.amount);
         // A lock made again is the very same coin: whichever of the two transactions lands,
         // the note both sides hold finds it.
         let (receiver_preimage, sender_randomness) = match again {
             Some(note) => {
-                ensure!(note.utxo == utxo && note.hash_lock == hex(&hash_lock) && note.refund_after_ms == refund_after_ms, "a lock made again must be the same lock");
+                ensure!(note.utxo == utxo && note.hash_lock == hex(&hash_lock) && note.refund_after_ms == refund_after_ms && note.claim_to == claim_to, "a lock made again must be the same lock");
                 (note.receiver_preimage, note.sender_randomness)
             }
             None => {
@@ -289,6 +341,7 @@ impl LightWallet {
             utxo: utxo.clone(),
             sender_randomness,
             receiver_preimage,
+            claim_to,
         };
         // No on-chain notification: the note goes to the counterparty directly.
         let output = TxOutput::no_notification_as_change(utxo, sender_randomness, receiver_preimage.hash());
@@ -380,6 +433,35 @@ impl LightWallet {
         })
     }
 
+    /// Terms for a claim to this wallet (docs/watchtower.md): a fresh Generation address of its
+    /// own, from the claim-to keys (scanned by name, apart from the address window: most are
+    /// never paid, the wallet claiming itself), and sender randomness that follows from it.
+    /// The lock's note keeps the key index.
+    pub fn claim_to_terms(&mut self) -> Result<ClaimToTerms> {
+        let key_index = crate::CLAIM_TO_KEY_BASE + self.state.claim_to_next;
+        self.state.claim_to_next += 1;
+        self.derive_claim_to_keys();
+        let key = self.entropy.nth_spending_key(crate::SCANNED_KEY_TYPES[0], key_index);
+        let address: neptune_wallet::address::ReceivingAddress = key.to_address();
+        let receiver_digest = address.privacy_digest();
+        Ok(ClaimToTerms {
+            key_index,
+            address: address.to_bech32m(self.state.network)?,
+            lock_script_hash: address.lock_script_hash(),
+            receiver_digest,
+            sender_randomness: self.entropy.generate_sender_randomness(BlockHeight::from(key_index), receiver_digest),
+        })
+    }
+
+    /// Scans the claim-to key a lock's note names (`ClaimToTerms::key_index`), as after a
+    /// restore from the phrase: the wallet cannot tell from the chain which it handed out.
+    pub fn claim_to_key_seen(&mut self, key_index: u64) -> Result<()> {
+        ensure!(key_index >= crate::CLAIM_TO_KEY_BASE, "not a claim-to key");
+        self.state.claim_to_next = self.state.claim_to_next.max(key_index - crate::CLAIM_TO_KEY_BASE + 1);
+        self.derive_claim_to_keys();
+        Ok(())
+    }
+
     /// The index set of a located lock, for the node's membership proof.
     pub fn htlc_index_set(note: &HtlcNote, located: Located) -> AbsoluteIndexSet {
         note.index_set(located.aocl_index)
@@ -402,4 +484,46 @@ pub fn hex_bytes(text: &str) -> Result<Vec<u8>> {
         bail!("not hex");
     }
     Ok((0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect())
+}
+
+/// A claim to the claimer (docs/watchtower.md), built with no key: the lock's `note` (with its
+/// claim-to terms), the secret, the fee step, and the lock's membership proof against
+/// `mutator_set`. The only output is the claimer's own coin, with its on-chain notice so the
+/// claimer's wallet finds it; the fee is the step's.
+#[allow(clippy::too_many_arguments)]
+pub fn build_htlc_claim_to(
+    note: &HtlcNote,
+    preimage: [u8; 32],
+    fee_step: usize,
+    membership: neptune_mutator_set::ms_membership_proof::MsMembershipProof,
+    mutator_set: MutatorSetAccumulator,
+    network: neptune_primitives::network::Network,
+    now_ms: u64,
+) -> Result<PrimitiveWitness> {
+    note.check()?;
+    let terms = note.claim_to.as_ref().context("this lock has no claim-to path")?;
+    let htlc = note.htlc()?;
+    let amount = note.utxo.get_native_currency_amount();
+    let records = terms.records(amount)?;
+    let (fee, _, record) = records.get(fee_step).cloned().context("no such fee step for this lock")?;
+    ensure!(mutator_set.verify(Tip5::hash(&note.utxo), &membership), "the lock's membership proof does not verify");
+    let address = neptune_wallet::address::ReceivingAddress::from_bech32m(&terms.address, network).context("the claim-to address")?;
+    ensure!(
+        address.lock_script_hash() == terms.lock_script_hash && address.privacy_digest() == terms.receiver_digest,
+        "the claim-to address is not the one its terms name"
+    );
+    let output = TxOutput::onchain_native_currency(amount + -fee, terms.sender_randomness, address, false);
+    ensure!(output.addition_record() == record, "the claimer's coin is not the lock's record");
+    let input = UnlockedUtxo::unlock(note.utxo.clone(), LockScriptAndWitness::new_with_nondeterminism(htlc.program(), Default::default()), membership);
+    // As for a refund: the witness proves kernel leaves, so it is assembled once, the paths read
+    // from that kernel, and the claim-to witness put into that same object.
+    let mut witness = TransactionDetails::new(vec![input], vec![output], fee, None, Timestamp::millis(now_ms), mutator_set, network).primitive_witness();
+    let spend = Spend::ClaimTo {
+        preimage,
+        variant: fee_step,
+        outputs_path: witness.kernel.mast_path(TransactionKernelField::Outputs),
+        fee_path: witness.kernel.mast_path(TransactionKernelField::Fee),
+    };
+    witness.lock_scripts_and_witnesses[0] = LockScriptAndWitness::new_with_nondeterminism(htlc.program(), htlc.witness(&spend));
+    Ok(witness)
 }
